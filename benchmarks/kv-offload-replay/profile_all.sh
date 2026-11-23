@@ -663,7 +663,7 @@ for variant in variants:
         run_dir = os.path.join(sweep_dir, f"sweep-{raw_sz}")
         point = {"dram_gib": gib, "req_per_s": None, "tok_per_s": None,
                  "wall_s": None, "gens": None, "rounds": None,
-                 "ttft_p50_ms": None, "ttft_p95_ms": None}
+                 "ttft_p50_ms": None, "ttft_p95_ms": None, "ttft_p99_ms": None}
 
         slug = variant.lower()
         rfile = os.path.join(run_dir, f"result-{slug}.json")
@@ -750,7 +750,9 @@ for variant in variants:
             def _pct(vals, p):
                 return vals[min(len(vals) - 1, int(p * len(vals)))]
             point["ttft_p50_ms"] = _pct(ttfts, 0.50) * 1000
-            point["ttft_p95_ms"] = ttfts[-1] * 1000          # max: with ~8 turns a p95 is just the max
+            # Same nearest-rank rule as the client's summary line.
+            point["ttft_p99_ms"] = _pct(ttfts, 0.99) * 1000
+            point["ttft_p95_ms"] = ttfts[-1] * 1000          # max (kept in the p95 slot)
             point["ttft_all_s"] = ttfts
             point["ttft_src"] = f"per-turn (n={len(ttfts)})"
         elif summ is not None:
@@ -948,6 +950,8 @@ for vi, variant in enumerate(variants):
     p95s = [p["ttft_p95_ms"] for p in rows[variant]]
     c = COLORS[vi % len(COLORS)]
     series2.append((f"{variant} p50", c, [v / 1000 if v is not None else None for v in p50s], ""))
+    p99s = [p["ttft_p99_ms"] for p in rows[variant]]
+    series2.append((f"{variant} p99", c, [v / 1000 if v is not None else None for v in p99s], "2,3"))
     series2.append((f"{variant} max", c, [v / 1000 if v is not None else None for v in p95s], "6,3"))
 chart2 = line_chart(x_labels, series2, "DRAM tier (GiB)", "TTFT (s)")
 
@@ -967,6 +971,7 @@ for variant in variants:
             f'<td>{fmt_num(p["req_per_s"])}</td>'
             f'<td>{fmt_num(p["tok_per_s"])}</td>'
             f'<td>{fmt_num(p["ttft_p50_ms"] / 1000 if p["ttft_p50_ms"] is not None else None)}</td>'
+            f'<td>{fmt_num(p["ttft_p99_ms"] / 1000 if p["ttft_p99_ms"] is not None else None)}</td>'
             f'<td>{fmt_num(p["ttft_p95_ms"] / 1000 if p["ttft_p95_ms"] is not None else None)}</td>'
             f'<td>{ttft_all_cell(p)}</td>'
             f'<td>{fmt_num(p["wall_s"])}</td>'
@@ -1118,7 +1123,7 @@ remote using certus-server's own per-tier counts. Miss means the prefix was reco
 <h2>Data</h2>
 <table>
 <tr><th>Variant</th><th>DRAM (GiB)</th><th>req/s</th><th>tok/s</th>
-    <th>TTFT p50 (s)</th><th>TTFT max (s)</th><th>TTFT, every turn (s, sorted)</th><th>Wall (s)</th><th>Gens</th></tr>
+    <th>TTFT p50 (s)</th><th>TTFT p99 (s)</th><th>TTFT max (s)</th><th>TTFT, every turn (s, sorted)</th><th>Wall (s)</th><th>Gens</th></tr>
 {"".join(table_rows)}
 </table>
 </section>
