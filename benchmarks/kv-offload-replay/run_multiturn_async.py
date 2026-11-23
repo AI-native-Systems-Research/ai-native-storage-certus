@@ -105,7 +105,7 @@ async def run_async(engine, convs, sampling_params, *, prompt_budget, max_rounds
     """
     import asyncio
 
-    turn_records = []  # (conv, turn, prompt_toks, gen_toks, ttft, latency)
+    turn_records = []  # (conv, turn, prompt_toks, gen_toks, ttft, latency, start_s)
     samples = []       # (t, sampler_value)
     # Live progress state (read by the heartbeat, mutated by each coroutine).
     n_convs = len(convs)
@@ -146,7 +146,9 @@ async def run_async(engine, convs, sampling_params, *, prompt_budget, max_rounds
             else:
                 response, gen_toks = "", 0
             context = context + response
-            turn_records.append((i, k, nt, gen_toks, ttft, latency))
+            # start_s: when the turn was submitted, relative to the run start
+            # (t_start is set before any conversation coroutine runs).
+            turn_records.append((i, k, nt, gen_toks, ttft, latency, t0 - t_start))
             if on_turn_end is not None:
                 on_turn_end(i, k, nt, gen_toks, ttft, latency)
         conv_done[i] = True
@@ -347,11 +349,12 @@ def run_async_driver(engine_kwargs, convs, sampling_params, *, prompt_budget,
           f"ttft_p50={_pct(ttfts, 0.50)}", file=sys.stderr, flush=True)
     # One exact line per turn, so reports can show the real TTFT distribution
     # rather than vLLM's coarse TTFT histogram buckets.
-    for conv, turn, ptoks, gtoks, ttft, latency in sorted(
+    for conv, turn, ptoks, gtoks, ttft, latency, start_s in sorted(
             result["turn_records"], key=lambda r: (r[0], r[1])):
         ttft_s = f"{ttft:.6f}" if ttft is not None else "none"
         print(f"[turn] conv={conv} turn={turn} prompt_toks={ptoks} "
-              f"gen_toks={gtoks} ttft_s={ttft_s} latency_s={latency:.6f}",
+              f"gen_toks={gtoks} ttft_s={ttft_s} latency_s={latency:.6f} "
+              f"start_s={start_s:.6f}",
               file=sys.stderr, flush=True)
 
     # ── Per-tick [prom] markers (renderer input) ──────────────────────────────
