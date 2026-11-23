@@ -881,29 +881,27 @@ def line_chart(x_labels, series, x_title, y_title):
 
 def ttft_time_chart(turns):
     # TTFT of every turn against when it was submitted, one series per
-    # conversation (= document for long-doc-qa). Log y: cold prefills are ~100x
-    # the cached turns, and a linear axis flattens the cached turns to a line.
+    # conversation (= document for long-doc-qa). Linear y axis from 0.
     pts = [t for t in turns if t["ttft"] and t["ttft"] > 0 and t["start"] is not None]
     if not pts:
         return '<p style="color:var(--muted)">No per-turn data for this run.</p>'
     pw = W - PAD_L - PAD_R
     ph = H - PAD_T - PAD_B
     x_max = max(t["start"] for t in pts) * 1.03 or 1.0
-    lo = math.floor(math.log10(min(t["ttft"] for t in pts)))
-    hi = math.ceil(math.log10(max(t["ttft"] for t in pts)))
-    if hi == lo:
-        hi += 1
+    y_max = max(t["ttft"] for t in pts) * 1.08
     def sx(v): return PAD_L + v / x_max * pw
-    def sy(v): return PAD_T + ph - (math.log10(v) - lo) / (hi - lo) * ph
+    def sy(v): return PAD_T + ph - v / y_max * ph
 
     out = [f'<svg viewBox="0 0 {W} {H}" xmlns="http://www.w3.org/2000/svg" '
            f'style="width:100%;max-width:{W}px;font:12px system-ui">']
-    for e in range(lo, hi + 1):
-        y = sy(10 ** e)
+    n_y = 5
+    for i in range(n_y + 1):
+        v = y_max * i / n_y
+        y = sy(v)
         out.append(f'<line x1="{PAD_L}" y1="{y:.1f}" x2="{PAD_L+pw}" y2="{y:.1f}" '
                    f'stroke="var(--grid)" stroke-width="1"/>')
         out.append(f'<text x="{PAD_L-8}" y="{y:.1f}" text-anchor="end" dominant-baseline="middle" '
-                   f'fill="var(--muted)" font-size="11">{fmt_num(10 ** e)}</text>')
+                   f'fill="var(--muted)" font-size="11">{v:,.0f}</text>')
     n_x = 5
     for i in range(n_x + 1):
         v = x_max * i / n_x
@@ -915,7 +913,7 @@ def ttft_time_chart(turns):
     out.append(f'<text x="{PAD_L + pw/2}" y="{H+2}" text-anchor="middle" fill="var(--muted)" '
                f'font-size="12">turn submitted (s since run start)</text>')
     out.append(f'<text x="14" y="{PAD_T + ph/2}" text-anchor="middle" fill="var(--muted)" '
-               f'font-size="12" transform="rotate(-90 14 {PAD_T + ph/2})">TTFT (s, log)</text>')
+               f'font-size="12" transform="rotate(-90 14 {PAD_T + ph/2})">TTFT (s)</text>')
     convs = sorted({t["conv"] for t in pts})
     legend = []
     for ci, c in enumerate(convs):
