@@ -628,6 +628,43 @@ def yarn_hf_overrides(model, max_model_len, native=32768):
                              "original_max_position_embeddings": native}}
 
 
+def dual_chunk_hf_overrides(model, max_model_len):
+    """Return ``hf_overrides`` dropping ``dual_chunk_attention_config`` when the
+    whole context fits in one chunk, else ``{}``.
+
+    Qwen2.5-*-1M configs carry a ``dual_chunk_attention_config`` (chunk_size
+    262144). vLLM's Qwen2 model then passes ``layer_idx`` and that config to the
+    attention layer, but vLLM no longer ships a dual-chunk backend (none in 0.26
+    or 0.30), so engine init fails with "FlashAttentionImpl.__init__() got an
+    unexpected keyword argument 'layer_idx'". When ``max_model_len`` is at most
+    ``chunk_size`` every sequence is a single chunk, and dual-chunk attention
+    reduces exactly to ordinary causal attention, so removing the config changes
+    nothing numerically. Longer windows raise instead of silently changing the
+    attention math."""
+    try:
+        from transformers import PretrainedConfig
+        cfg, _ = PretrainedConfig.get_config_dict(model)
+    except Exception as e:  # noqa: BLE001 — unreadable config: let vLLM report it
+        print(f"[engine] could not read {model} config for the dual-chunk check: {e}",
+              file=sys.stderr)
+        return {}
+    dca = cfg.get("dual_chunk_attention_config")
+    if not dca:
+        return {}
+    chunk = int(dca.get("chunk_size") or 0)
+    if not max_model_len:  # unset: vLLM uses the model's full native window
+        max_model_len = int(cfg.get("max_position_embeddings") or 0)
+    if not chunk or not max_model_len or max_model_len > chunk:
+        raise SystemExit(
+            f"[engine] {model} uses dual-chunk attention (chunk_size={chunk or '?'}), "
+            f"which this vLLM has no backend for; max_model_len={max_model_len} needs "
+            f"it. Use max_model_len <= {chunk or 'chunk_size'}.")
+    print(f"[engine] dropping dual_chunk_attention_config (max_model_len "
+          f"{max_model_len} <= chunk_size {chunk}: one chunk == full attention)",
+          file=sys.stderr)
+    return {"dual_chunk_attention_config": None}
+
+
 def build_engine(engine_kwargs, *, async_mode=False):
     """Construct the vLLM engine from a fully-assembled kwargs dict.
 
@@ -640,7 +677,15 @@ def build_engine(engine_kwargs, *, async_mode=False):
 
     The same ``engine_kwargs`` feed both modes, so a driver flips between batched
     and async by toggling this one flag — the backend config is not duplicated.
+
+    Applies :func:`dual_chunk_hf_overrides` here, so every driver (and so every
+    backend being compared) gets the same model config.
     """
+    engine_kwargs = dict(engine_kwargs)
+    _dca = dual_chunk_hf_overrides(engine_kwargs.get("model", ""),
+                                   int(engine_kwargs.get("max_model_len") or 0))
+    if _dca:
+        engine_kwargs["hf_overrides"] = {**(engine_kwargs.get("hf_overrides") or {}), **_dca}
     if not async_mode:
         from vllm import LLM
         return LLM(**engine_kwargs)
