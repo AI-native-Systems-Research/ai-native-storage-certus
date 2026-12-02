@@ -5,6 +5,8 @@
 # Variants (run in this order):
 #   NoOffload      GPU-only baseline                 (image certus-offload, OFFLOAD_MODE=none)
 #   Certus-SPDK    shmq client + certus-server-yaml  (image certus-shmq-connector + host server)
+#   Certus-iouring same client; full-kernel-block server build (io_uring on the raw
+#                  kernel-nvme drives). Opt-in: runs only when named in --only.
 #   CPUOffload     vLLM OffloadingConnector -> host RAM (image certus-offload, default mode)
 #   SharedStorage  llmd_fs_backend on RAID0/XFS      (image certus-sharedstorage)
 #                  vLLM <= 0.23 path (native tiering not yet available)
@@ -161,6 +163,11 @@ DATASET_HOST="${SCRIPT_DIR}/../../data/sharegpt_12turn_450.json"
 # (winning over the baked default). Empty = the baked/named dataset.
 DATASET_OVERRIDE=""
 SERVER_BIN="${REPO_ROOT}/target/release/certus-server-yaml"
+# Certus-iouring needs the full-kernel-block build (scripts/build-certus-kernel-block.sh).
+# It shares the default output path with the SPDK build, so one checkout holds only
+# one of them at a time: point --iouring-server-bin at a second build to run both
+# certus variants in one pass. Each variant refuses the other's build.
+IOURING_SERVER_BIN="${IOURING_SERVER_BIN:-$SERVER_BIN}"
 # llmd_fs_backend repo (for --rebuild of the SharedStorage image). Empty = auto:
 # resolved after --model-fs is parsed, preferring <model-fs>/llm-d-kv-cache/...
 # (where it lives on this host) with a $HOME fallback. Override via env.
@@ -287,9 +294,14 @@ Flags (all optional; defaults shown):
                                pre-build them). Tiered-CPU-FS needs the native
                                TieringOffloadingSpec (vLLM >= 0.23); use SharedStorage
                                on older. [default 0.26.0]
+  --iouring-server-bin <path>  certus-server-yaml built with the full-kernel-block
+                               profile, for certus-iouring. [target/release/certus-server-yaml]
   --only a,b                   Run only these variants.
   --skip a,b                   Skip these variants.
-                               Names: nooffload, cpuoffload, certus-spdk, sharedstorage, tiered-cpu-fs.
+                               Names: nooffload, cpuoffload, certus-spdk, certus-iouring,
+                               sharedstorage, tiered-cpu-fs. certus-iouring is opt-in: it
+                               runs only when named in --only (needs io_uring enabled,
+                               kernel.io_uring_disabled != 2).
   --logdir <dir>               Output dir. [<model-fs>/kvprofile-<runid>]
   --report-only                Run nothing; rebuild <logdir>/dram-sweep-report.html from the
                                sweep-<size>/ dirs already in --logdir (sizes and variants
@@ -330,6 +342,7 @@ while [[ $# -gt 0 ]]; do
         --workload)         WORKLOAD_NAME="$2"; shift 2;;
         --min-turns)        SHAREGPT_MIN_TURNS="$2"; shift 2;;
         --max-turns)        SHAREGPT_MAX_TURNS="$2"; shift 2;;
+        --iouring-server-bin) IOURING_SERVER_BIN="$2"; shift 2;;
         --only)             ONLY="$2"; shift 2;;
         --skip)             SKIP="$2"; shift 2;;
         --logdir)           LOGDIR="$2"; shift 2;;
@@ -410,7 +423,7 @@ fi
 # Reject unknown --only/--skip tokens up front. want() does substring-on-comma
 # matching, so a typo (e.g. --only cpu, --only certus) silently selects nothing and
 # that variant just never runs — fail loudly instead.
-VALID_VARIANTS="nooffload cpuoffload certus-spdk sharedstorage tiered-cpu-fs"
+VALID_VARIANTS="nooffload cpuoffload certus-spdk certus-iouring sharedstorage tiered-cpu-fs"
 for _list in "$ONLY" "$SKIP"; do
     [[ -z "$_list" ]] && continue
     IFS=',' read -ra _toks <<<"$_list"
@@ -1234,6 +1247,7 @@ iostat_dev() {
 # Reconfigure the shared NVMe group for a phase via tools/configure-bench.sh.
 #   sharedstorage -> kernel nvme + RAID0/XFS at $SHARED_FS
 #   certus        -> vfio-pci + 1G hugepages (SPDK)
+#   certus-kernel -> kernel nvme (raw, no RAID) + 1G hugepages (io_uring build)
 # Runtime-only; configure-bench.sh never reboots. Output tee'd for audit. Assumes
 # sudo was already cached (see preflight). Returns configure-bench.sh's exit code.
 reconfigure() {  # mode
@@ -1249,7 +1263,7 @@ reconfigure() {  # mode
     # count to CERTUS_HUGEPAGES whenever certus-spdk is also selected; its runtime
     # pages are still released (free_1g_hugepages) so SharedStorage's RAM is fair.
     local hp_env=()
-    if [[ "$mode" == "sharedstorage" ]] && want certus-spdk; then
+    if [[ "$mode" == "sharedstorage" ]] && { want certus-spdk || want certus-iouring; }; then
         hp_env=(SS_HUGEPAGES="${CERTUS_HUGEPAGES:-16}")
     fi
     log "reconfigure host -> ${mode} on [${NVME_BDFS}] (see reconfigure-${mode}.log)"
@@ -1270,7 +1284,7 @@ reconfigure() {  # mode
 # host-RAM backends (CPUOffload) and page cache aren't starved under mem=32G. Safe
 # after stop_server; pages still held by a live process simply won't drop to 0.
 free_1g_hugepages() {
-    log "releasing 1G hugepages -> RAM (post Certus-SPDK; see free-hugepages.log)"
+    log "releasing 1G hugepages -> RAM (post Certus; see free-hugepages.log)"
     sudo bash -c '
         for f in /sys/devices/system/node/node*/hugepages/hugepages-1048576kB/nr_hugepages; do
             [ -w "$f" ] && echo 0 > "$f"
@@ -1354,6 +1368,9 @@ fi
 # Selection helpers
 want() {
     local v="$1"
+    # certus-iouring needs a separate server build and io_uring enabled on the host,
+    # so a plain run (no --only) keeps the established variant set.
+    if [[ "$v" == "certus-iouring" && -z "$ONLY" ]]; then return 1; fi
     if [[ -n "$ONLY" ]]; then [[ ",$ONLY," == *",$v,"* ]] || return 1; fi
     if [[ -n "$SKIP" ]]; then [[ ",$SKIP," == *",$v,"* ]] && return 1; fi
     return 0
@@ -1466,7 +1483,7 @@ PARAMS_EOF
 # Reconfiguring the shared NVMe group (RAID0/XFS <-> vfio/hugepages) needs root.
 # Cache the sudo credential ONCE, up front — before any long-running work — but
 # only when a storage backend is actually selected.
-if want sharedstorage || want tiered-cpu-fs || want certus-spdk; then
+if want sharedstorage || want tiered-cpu-fs || want certus-spdk || want certus-iouring; then
     log "shared NVMe group for storage backends: [${NVME_BDFS}]"
     # Fail fast on a mistyped or absent PCI address: every device in the group must
     # exist in sysfs. Otherwise a bad BDF (e.g. a dropped domain digit, 000:61:00.0
@@ -1855,6 +1872,7 @@ sa_connector_for() {
         CPUOffload)    echo cpu ;;
         Tiered-CPU-FS) echo tiered ;;
         Certus-SPDK)   echo certus ;;
+        Certus-iouring) echo certus ;;
         *)             echo "" ;;
     esac
 }
@@ -1902,7 +1920,7 @@ run_server_bench() {  # variant
     local connector; connector="$(sa_connector_for "$variant")"
     local f="${LOGDIR}/${variant}.log"
     if [[ -z "$connector" ]]; then
-        record "$variant" "SKIPPED" "" "" "" "" "" "synthetic-agentic has no serve_vllm connector arm for ${variant} (supported: NoOffload/CPUOffload/Tiered-CPU-FS/Certus-SPDK)" ""
+        record "$variant" "SKIPPED" "" "" "" "" "" "synthetic-agentic has no serve_vllm connector arm for ${variant} (supported: NoOffload/CPUOffload/Tiered-CPU-FS/Certus-SPDK/Certus-iouring)" ""
         warn "${variant} SKIPPED (synthetic-agentic): no serve_vllm connector arm"
         return 0
     fi
@@ -2081,7 +2099,9 @@ SERVER_PID=""
 scrape_certus_metrics() {
     [[ "${CERTUS_METRICS_PORT:-0}" -gt 0 ]] || return 0
     [[ -n "${LOGDIR:-}" && -d "${LOGDIR:-}" ]] || return 0
-    local prom="${LOGDIR}/certus-metrics.prom"
+    # CERTUS_METRICS_SUFFIX is set per certus variant so two in one run don't clobber.
+    local prom="${LOGDIR}/certus-metrics${CERTUS_METRICS_SUFFIX:-}.prom"
+    local hits="${LOGDIR}/certus-tier-hits${CERTUS_METRICS_SUFFIX:-}.json"
     if ! curl -sf --max-time 5 "http://127.0.0.1:${CERTUS_METRICS_PORT}/metrics" -o "$prom"; then
         warn "certus /metrics scrape failed on port ${CERTUS_METRICS_PORT} — no DRAM/SSD hit split for this run"
         rm -f "$prom"
@@ -2096,14 +2116,14 @@ scrape_certus_metrics() {
             d+=0; s+=0; r+=0; m+=0; t=d+s+r
             pd = t>0 ? 100*d/t : 0; ps = t>0 ? 100*s/t : 0; pr = t>0 ? 100*r/t : 0
             printf "{\"dram_hits\": %d, \"ssd_hits\": %d, \"remote_hits\": %d, \"certus_misses\": %d, \"served\": %d, \"dram_pct\": %.2f, \"ssd_pct\": %.2f, \"remote_pct\": %.2f}\n", d, s, r, m, t, pd, ps, pr
-        }' "$prom" > "${LOGDIR}/certus-tier-hits.json"
-    log "certus tier hits: $(cat "${LOGDIR}/certus-tier-hits.json")"
+        }' "$prom" > "$hits"
+    log "certus tier hits: $(cat "$hits")"
 }
 stop_server() {
     [[ -z "$SERVER_PID" ]] && return 0
     sudo kill -0 "$SERVER_PID" 2>/dev/null || { SERVER_PID=""; return 0; }
     scrape_certus_metrics
-    log "stopping Certus-SPDK server (pid ${SERVER_PID})"
+    log "stopping certus server (pid ${SERVER_PID})"
     sudo kill -TERM "$SERVER_PID" 2>/dev/null
     for _ in $(seq 1 8); do
         sudo kill -0 "$SERVER_PID" 2>/dev/null || { SERVER_PID=""; return 0; }
@@ -2116,14 +2136,19 @@ stop_server() {
 }
 trap 'stop_server; stop_gpu_sampler; unlock_gpu_clocks' EXIT
 
-if want certus-spdk; then
-    cs_skip=""
-    if [[ ${#DEVICE_PCI[@]} -eq 0 ]]; then
-        cs_skip="no --device-pci given (Certus-SPDK server needs an NVMe device)"
-    elif [[ ! -x "$SERVER_BIN" ]]; then
-        cs_skip="server binary not built at ${SERVER_BIN} (cargo build --release -p certus-server-yaml --features rw-telemetry)"
-    fi
-    if [[ -z "$cs_skip" ]] && { [[ "$DO_REBUILD" -eq 1 ]] || ! img_exists_shmq "$IMG_SHMQ"; }; then
+# True if a certus-server-yaml binary was built with the full-kernel-block profile.
+# build.rs compiles only the selected profile's name into the binary, so the name
+# is present in that build and absent from the SPDK ones.
+is_kernel_block_bin() { grep -aq 'full-kernel-block' "$1" 2>/dev/null; }
+
+# Check (or with --rebuild, build) the shmq client image once per run; both certus
+# variants use it. Sets SHMQ_SKIP to a skip reason, empty when the image is ready.
+# Call it directly, not in $(...): the once-per-run state must survive the call.
+SHMQ_IMAGE_STATE=""   # "" = not checked yet, "ok", or the skip reason
+SHMQ_SKIP=""
+ensure_shmq_image() {
+    if [[ -z "$SHMQ_IMAGE_STATE" ]]; then
+        SHMQ_IMAGE_STATE="ok"
         if [[ "$DO_REBUILD" -eq 1 ]]; then
             log "building ${IMG_SHMQ} into ${PODMAN_STORE}"
             command podman --root "$PODMAN_STORE" --runroot "$PODMAN_RUNROOT" build \
@@ -2131,28 +2156,193 @@ if want certus-spdk; then
                 -f "${REPO_ROOT}/certus-shmq-connector/Dockerfile" \
                 -t "${IMG_SHMQ#localhost/}" "$REPO_ROOT" \
                 > "${LOGDIR}/build-shmq.log" 2>&1 \
-                || cs_skip="shmq image build failed (see build-shmq.log)"
-        else
-            cs_skip="image ${IMG_SHMQ} missing (pass --rebuild to build it)"
+                || SHMQ_IMAGE_STATE="shmq image build failed (see build-shmq.log)"
+        elif ! img_exists_shmq "$IMG_SHMQ"; then
+            SHMQ_IMAGE_STATE="image ${IMG_SHMQ} missing (pass --rebuild to build it)"
         fi
     fi
+    SHMQ_SKIP=""
+    [[ "$SHMQ_IMAGE_STATE" == "ok" ]] || SHMQ_SKIP="$SHMQ_IMAGE_STATE"
+}
+
+# After reconfigure certus/certus-kernel: echo a skip reason if the 1G pool fell
+# short. configure-bench.sh has already set the boot param, so the fix is a single
+# reboot + re-run; here we degrade to a clean SKIP.
+check_1g_pool() {
+    local hp_path="/sys/devices/system/node/node${HUGEPAGES_1G_NODE}/hugepages/hugepages-1048576kB/nr_hugepages"
+    local hp_now; hp_now="$(cat "$hp_path" 2>/dev/null || echo 0)"
+    if [[ "${hp_now:-0}" -lt "$HUGEPAGES_1G_TARGET" ]]; then
+        echo "1G hugepages under-allocated (got ${hp_now}/${HUGEPAGES_1G_TARGET}); boot param set by configure-bench.sh — reboot once and re-run"
+    fi
+}
+
+# Start a certus-server-yaml build on the given device flags, wait for its mailbox,
+# then drive the selected workload through the shmq client (or vLLM serve for
+# synthetic-agentic). Shared by Certus-SPDK and Certus-iouring; the label names the
+# result row, and its lowercase slug the client log. Certus-SPDK keeps the
+# historical server.log / certus-metrics.prom names; other labels get a suffix.
+run_certus_variant() {  # label bin dev-flag...
+    local label="$1" bin="$2"; shift 2
+    local dev_flags=("$@")
+    local slug; slug="$(printf '%s' "$label" | tr '[:upper:]' '[:lower:]')"
+    local slog="${LOGDIR}/server.log"
+    CERTUS_METRICS_SUFFIX=""
+    if [[ "$label" != "Certus-SPDK" ]]; then
+        slog="${LOGDIR}/server-${slug}.log"
+        CERTUS_METRICS_SUFFIX="-${slug}"
+    fi
+    local up f rc
+    # Pin the whole server to the NVMe/hugepage NUMA node (HUGEPAGES_1G_NODE,
+    # normally node 0). The 1G pages and the NVMe group both live there; without
+    # this the SPDK reactor can land on the other socket and try to allocate the
+    # memory tier from that node's (empty) 1G pool — "set_mempolicy failed" +
+    # spdk_zmalloc failure. GPU access is NUMA-agnostic, so binding host CPU and
+    # memory to node 0 (everything but the GPU) is exactly what we want.
+    numa_prefix=()
+    if command -v numactl >/dev/null 2>&1; then
+        numa_prefix=(numactl "--cpunodebind=${HUGEPAGES_1G_NODE}" "--membind=${HUGEPAGES_1G_NODE}")
+    fi
+    # Start from a clean mailbox so a stale file from a crashed prior run
+    # can't fool the client preflight (the server recreates it anyway).
+    rm -f "$SHM_PATH"
+    log "starting ${label} server: ${dev_flags[*]} --memory-tier-size ${MEM_TIER_SIZE} shm=${SHM_PATH} channels=${CHANNELS} (numa node ${HUGEPAGES_1G_NODE})"
+    # certus-server-yaml bundles libcudart, which dlopen()s libcuda.so.1 (the
+    # NVIDIA driver's userspace API lib). Normally that's in the ldconfig cache
+    # and this block is a no-op; where the driver lives off the default loader
+    # path -- ostree/RHCOS (/var/home/core/nvdrv/NVIDIA-<ver>) or a GPU-operator
+    # driver container (/run/nvidia/driver/...) -- CUDA init otherwise fails with
+    # cudaErrorInsufficientDriver ("driver version is insufficient"). Discover
+    # the dir and put it on LD_LIBRARY_PATH so the launch never depends on the
+    # caller's environment.
+    _libcuda_ok=0
+    if ldconfig -p 2>/dev/null | grep -q 'libcuda\.so\.1'; then _libcuda_ok=1; fi
+    if [[ "$_libcuda_ok" -eq 0 && -n "${LD_LIBRARY_PATH:-}" ]]; then
+        _oldifs=$IFS; IFS=:
+        for _d in $LD_LIBRARY_PATH; do
+            if [[ -e "$_d/libcuda.so.1" ]]; then _libcuda_ok=1; break; fi
+        done
+        IFS=$_oldifs
+    fi
+    if [[ "$_libcuda_ok" -eq 0 ]]; then
+        _cuda_dir=""
+        _nv_ver="$(cat /sys/module/nvidia/version 2>/dev/null || true)"
+        for _d in \
+            ${_nv_ver:+"/var/home/core/nvdrv/NVIDIA-$_nv_ver"} \
+            /run/nvidia/driver/usr/lib64 \
+            /run/nvidia/driver/usr/lib/x86_64-linux-gnu \
+            /usr/lib64 /usr/lib/x86_64-linux-gnu; do
+            if [[ -e "$_d/libcuda.so.1" ]]; then _cuda_dir="$_d"; break; fi
+        done
+        if [[ -z "$_cuda_dir" ]]; then
+            _hit="$(find /var/home/core/nvdrv /run/nvidia /opt/nvidia -maxdepth 5 -name 'libcuda.so.1' -print -quit 2>/dev/null || true)"
+            if [[ -n "$_hit" ]]; then _cuda_dir="$(dirname "$_hit")"; fi
+        fi
+        if [[ -n "$_cuda_dir" ]]; then
+            export LD_LIBRARY_PATH="${_cuda_dir}:${LD_LIBRARY_PATH:-}"
+            log "${label} server: added ${_cuda_dir} to LD_LIBRARY_PATH for libcuda.so.1"
+        else
+            warn "${label} server: libcuda.so.1 not found off the ldconfig path; CUDA init may fail (set LD_LIBRARY_PATH to the NVIDIA driver dir)"
+        fi
+    fi
+    metrics_flags=()
+    [[ "${CERTUS_METRICS_PORT:-0}" -gt 0 ]] && metrics_flags=(--metrics-port "$CERTUS_METRICS_PORT")
+    sudo env LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" "${numa_prefix[@]}" "$bin" "${dev_flags[@]}" \
+        "${metrics_flags[@]}" \
+        --memory-tier-size "$MEM_TIER_SIZE" \
+        --memory-tier-eviction-threshold "$EVICT_THRESH" \
+        --shm-path "$SHM_PATH" \
+        --channels "$CHANNELS" \
+        --format \
+        > "$slog" 2>&1 &
+    SERVER_PID=$!
+
+    # Readiness: no TCP port. The server builds the whole stack, then
+    # publishes the mailbox at SHM_PATH last — so its presence means the
+    # server is serving and the client container can attach via --ipc=host.
+    up=0
+    for _ in $(seq 1 "$SERVER_WAIT"); do
+        if ! sudo kill -0 "$SERVER_PID" 2>/dev/null; then break; fi
+        if [[ -e "$SHM_PATH" ]]; then up=1; sudo chmod a+rw "$SHM_PATH"; break; fi
+        sleep 1
+    done
+
+    if [[ "$up" -ne 1 ]]; then
+        record "$label" "SKIPPED" "" "" "" "" "" "server mailbox ${SHM_PATH} did not appear within ${SERVER_WAIT}s (see $(basename "$slog"))" "$slog"
+        warn "${label} SKIPPED: server did not come up"
+        stop_server
+    elif [[ "$WORKLOAD_NAME" == "synthetic-agentic" ]]; then
+        # Server mode: the host certus server is up and owns the mailbox;
+        # attach a vLLM serve (CertusShmqOffloadingSpec via --ipc=host) and drive
+        # it with inference-perf instead of the in-process shmq client.
+        log "server serving, mailbox ${SHM_PATH} — synthetic-agentic via vLLM serve + inference-perf"
+        run_server_bench "$label"
+        stop_server
+    else
+        log "server serving, mailbox ${SHM_PATH} — launching shmq client"
+        f="${LOGDIR}/${slug}.log"
+        gpu_mark start "$label"
+        # No CERTUS_SERVER: the shared /dev/shm mailbox at SHM_PATH is the
+        # endpoint (run-bench.sh shares it into the container via --ipc=host).
+        IMAGE="$IMG_SHMQ" \
+        GPU="$GPU" \
+        SHM_PATH="$SHM_PATH" \
+        NUM_CONVS="$NUM_CONVS" \
+        DATASET_HOST="$DATASET_OVERRIDE" \
+        MAX_ROUNDS="$MAX_ROUNDS" \
+        OUTPUT_TOKENS="$OUTPUT_TOKENS" \
+        MAX_MODEL_LEN="$MAX_MODEL_LEN" \
+        MAX_NUM_SEQS="$MAX_NUM_SEQS" \
+        MODEL="$MODEL" \
+        SLAB_SIZE_BYTES="$SLAB_SIZE_BYTES" \
+        TENSOR_PARALLEL_SIZE="$TENSOR_PARALLEL_SIZE" \
+        GPU_MEM_UTIL="$GPU_MEM_UTIL" \
+        GPU_KV_GB="$GPU_KV_GB" \
+        ENFORCE_EAGER="$ENFORCE_EAGER" \
+        WORKLOAD_MODE="$WORKLOAD_MODE" \
+        TRACE_OFFLOAD="$TRACE_OFFLOAD" \
+        TRACE_SUBMIT="$TRACE_SUBMIT" \
+        TRACE_OUT="$LOGDIR" \
+        WORKLOAD_NAME="$WORKLOAD_NAME" \
+        SHAREGPT_MIN_TURNS="$SHAREGPT_MIN_TURNS" \
+        SHAREGPT_MAX_TURNS="$SHAREGPT_MAX_TURNS" \
+        LONGDOC_DOC_TOKENS="$LONGDOC_DOC_TOKENS" \
+        LONGDOC_QUESTIONS="$LONGDOC_QUESTIONS" \
+        LONGDOC_NUM_DOCS="$LONGDOC_NUM_DOCS" \
+        LONGDOC_SEED="$LONGDOC_SEED" \
+        HF_CACHE="$HF_CACHE" \
+        VLLM_ALLOW_LONG_MAX_MODEL_LEN="${VLLM_ALLOW_LONG_MAX_MODEL_LEN:-1}" \
+        PODMAN_STORE="$PODMAN_STORE" \
+        PODMAN_RUNROOT="$PODMAN_RUNROOT" \
+            bash "${REPO_ROOT}/certus-shmq-connector/run-bench.sh" 2>&1 | tee "$f"
+        rc="${PIPESTATUS[0]}"
+        finish_variant "$label" "$rc" "$f"
+        stop_server
+    fi
+}
+
+if want certus-spdk; then
+    cs_skip=""
+    if [[ ${#DEVICE_PCI[@]} -eq 0 ]]; then
+        cs_skip="no --device-pci given (Certus-SPDK server needs an NVMe device)"
+    elif [[ ! -x "$SERVER_BIN" ]]; then
+        cs_skip="server binary not built at ${SERVER_BIN} (cargo build --release -p certus-server-yaml --features rw-telemetry)"
+    elif is_kernel_block_bin "$SERVER_BIN"; then
+        # The kernel-block build ignores --device-pci and falls back to
+        # /dev/nvme<i>n1, which can name drives outside the group.
+        cs_skip="${SERVER_BIN} is a full-kernel-block (io_uring) build; Certus-SPDK needs an SPDK build (run that build as certus-iouring instead)"
+    fi
+    if [[ -z "$cs_skip" ]]; then ensure_shmq_image; cs_skip="$SHMQ_SKIP"; fi
 
     # Flip the shared group to vfio-pci + 1G hugepages for SPDK (runtime; no reboot).
     # Certus-SPDK runs BEFORE SharedStorage, so the boot-reserved 1G pool is still
     # intact here and allocate_hugepages_node is normally a no-op (pool already at
     # target). Then verify the pool actually reached target — a reboot is warranted
     # ONLY if it fell short (e.g. the pages were freed/fragmented earlier this boot).
-    # configure-bench.sh has already set the boot param, so the fix is a single
-    # reboot + re-run; here we degrade to a clean SKIP.
     if [[ -z "$cs_skip" ]]; then
         if ! reconfigure certus; then
             cs_skip="host reconfigure -> certus failed (see reconfigure-certus.log)"
         else
-            hp_path="/sys/devices/system/node/node${HUGEPAGES_1G_NODE}/hugepages/hugepages-1048576kB/nr_hugepages"
-            hp_now="$(cat "$hp_path" 2>/dev/null || echo 0)"
-            if [[ "${hp_now:-0}" -lt "$HUGEPAGES_1G_TARGET" ]]; then
-                cs_skip="1G hugepages under-allocated (got ${hp_now}/${HUGEPAGES_1G_TARGET}); boot param set by configure-bench.sh — reboot once and re-run"
-            fi
+            cs_skip="$(check_1g_pool)"
         fi
     fi
 
@@ -2162,132 +2352,66 @@ if want certus-spdk; then
     else
         dev_flags=()
         for d in "${DEVICE_PCI[@]}"; do dev_flags+=(--device-pci "$d"); done
-        # Pin the whole server to the NVMe/hugepage NUMA node (HUGEPAGES_1G_NODE,
-        # normally node 0). The 1G pages and the NVMe group both live there; without
-        # this the SPDK reactor can land on the other socket and try to allocate the
-        # memory tier from that node's (empty) 1G pool — "set_mempolicy failed" +
-        # spdk_zmalloc failure. GPU access is NUMA-agnostic, so binding host CPU and
-        # memory to node 0 (everything but the GPU) is exactly what we want.
-        numa_prefix=()
-        if command -v numactl >/dev/null 2>&1; then
-            numa_prefix=(numactl "--cpunodebind=${HUGEPAGES_1G_NODE}" "--membind=${HUGEPAGES_1G_NODE}")
-        fi
-        # Start from a clean mailbox so a stale file from a crashed prior run
-        # can't fool the client preflight (the server recreates it anyway).
-        rm -f "$SHM_PATH"
-        log "starting Certus-SPDK server: ${dev_flags[*]} --memory-tier-size ${MEM_TIER_SIZE} shm=${SHM_PATH} channels=${CHANNELS} (numa node ${HUGEPAGES_1G_NODE})"
-        # certus-server-yaml bundles libcudart, which dlopen()s libcuda.so.1 (the
-        # NVIDIA driver's userspace API lib). Normally that's in the ldconfig cache
-        # and this block is a no-op; where the driver lives off the default loader
-        # path -- ostree/RHCOS (/var/home/core/nvdrv/NVIDIA-<ver>) or a GPU-operator
-        # driver container (/run/nvidia/driver/...) -- CUDA init otherwise fails with
-        # cudaErrorInsufficientDriver ("driver version is insufficient"). Discover
-        # the dir and put it on LD_LIBRARY_PATH so the launch never depends on the
-        # caller's environment.
-        _libcuda_ok=0
-        if ldconfig -p 2>/dev/null | grep -q 'libcuda\.so\.1'; then _libcuda_ok=1; fi
-        if [[ "$_libcuda_ok" -eq 0 && -n "${LD_LIBRARY_PATH:-}" ]]; then
-            _oldifs=$IFS; IFS=:
-            for _d in $LD_LIBRARY_PATH; do
-                if [[ -e "$_d/libcuda.so.1" ]]; then _libcuda_ok=1; break; fi
-            done
-            IFS=$_oldifs
-        fi
-        if [[ "$_libcuda_ok" -eq 0 ]]; then
-            _cuda_dir=""
-            _nv_ver="$(cat /sys/module/nvidia/version 2>/dev/null || true)"
-            for _d in \
-                ${_nv_ver:+"/var/home/core/nvdrv/NVIDIA-$_nv_ver"} \
-                /run/nvidia/driver/usr/lib64 \
-                /run/nvidia/driver/usr/lib/x86_64-linux-gnu \
-                /usr/lib64 /usr/lib/x86_64-linux-gnu; do
-                if [[ -e "$_d/libcuda.so.1" ]]; then _cuda_dir="$_d"; break; fi
-            done
-            if [[ -z "$_cuda_dir" ]]; then
-                _hit="$(find /var/home/core/nvdrv /run/nvidia /opt/nvidia -maxdepth 5 -name 'libcuda.so.1' -print -quit 2>/dev/null || true)"
-                if [[ -n "$_hit" ]]; then _cuda_dir="$(dirname "$_hit")"; fi
-            fi
-            if [[ -n "$_cuda_dir" ]]; then
-                export LD_LIBRARY_PATH="${_cuda_dir}:${LD_LIBRARY_PATH:-}"
-                log "Certus-SPDK server: added ${_cuda_dir} to LD_LIBRARY_PATH for libcuda.so.1"
-            else
-                warn "Certus-SPDK server: libcuda.so.1 not found off the ldconfig path; CUDA init may fail (set LD_LIBRARY_PATH to the NVIDIA driver dir)"
-            fi
-        fi
-        metrics_flags=()
-        [[ "${CERTUS_METRICS_PORT:-0}" -gt 0 ]] && metrics_flags=(--metrics-port "$CERTUS_METRICS_PORT")
-        sudo env LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" "${numa_prefix[@]}" "$SERVER_BIN" "${dev_flags[@]}" \
-            "${metrics_flags[@]}" \
-            --memory-tier-size "$MEM_TIER_SIZE" \
-            --memory-tier-eviction-threshold "$EVICT_THRESH" \
-            --shm-path "$SHM_PATH" \
-            --channels "$CHANNELS" \
-            --format \
-            > "${LOGDIR}/server.log" 2>&1 &
-        SERVER_PID=$!
+        run_certus_variant "Certus-SPDK" "$SERVER_BIN" "${dev_flags[@]}"
+    fi
+fi
 
-        # Readiness: no TCP port. The server builds the whole stack, then
-        # publishes the mailbox at SHM_PATH last — so its presence means the
-        # server is serving and the client container can attach via --ipc=host.
-        up=0
-        for _ in $(seq 1 "$SERVER_WAIT"); do
-            if ! sudo kill -0 "$SERVER_PID" 2>/dev/null; then break; fi
-            if [[ -e "$SHM_PATH" ]]; then up=1; sudo chmod a+rw "$SHM_PATH"; break; fi
-            sleep 1
-        done
+# ══ Certus-iouring ════════════════════════════════════════════════════════════
+# The same certus stack and shmq client as Certus-SPDK, served by the
+# full-kernel-block build: the drives stay on the kernel nvme driver and the extent
+# tier does io_uring on the raw block devices (SPDK only provides the hugepage DMA
+# pool). Runs right after Certus-SPDK, while the 1G pool is still reserved.
+if want certus-iouring; then
+    ci_skip=""
+    _iou="$(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo 0)"
+    if [[ ${#DEVICE_PCI[@]} -eq 0 ]]; then
+        ci_skip="no --device-pci given (Certus-iouring server needs an NVMe device)"
+    elif [[ ! -x "$IOURING_SERVER_BIN" ]]; then
+        ci_skip="server binary not built at ${IOURING_SERVER_BIN} (scripts/build-certus-kernel-block.sh, or pass --iouring-server-bin)"
+    elif ! is_kernel_block_bin "$IOURING_SERVER_BIN"; then
+        ci_skip="${IOURING_SERVER_BIN} is not a full-kernel-block (io_uring) build (scripts/build-certus-kernel-block.sh, or pass --iouring-server-bin)"
+    elif [[ "$_iou" == 2 ]]; then
+        # 1 still allows root (the server runs under sudo); 2 blocks every process.
+        ci_skip="io_uring is disabled on this host (kernel.io_uring_disabled=2); enable with: sudo sysctl kernel.io_uring_disabled=0"
+    fi
+    if [[ -z "$ci_skip" ]]; then ensure_shmq_image; ci_skip="$SHMQ_SKIP"; fi
 
-        if [[ "$up" -ne 1 ]]; then
-            record "Certus-SPDK" "SKIPPED" "" "" "" "" "" "server mailbox ${SHM_PATH} did not appear within ${SERVER_WAIT}s (see server.log)" "${LOGDIR}/server.log"
-            warn "Certus-SPDK SKIPPED: server did not come up"
-            stop_server
-        elif [[ "$WORKLOAD_NAME" == "synthetic-agentic" ]]; then
-            # Server mode: the host Certus-SPDK server is up and owns the mailbox;
-            # attach a vLLM serve (CertusShmqOffloadingSpec via --ipc=host) and drive
-            # it with inference-perf instead of the in-process shmq client.
-            log "server serving, mailbox ${SHM_PATH} — synthetic-agentic via vLLM serve + inference-perf"
-            run_server_bench "Certus-SPDK"
-            stop_server
+    if [[ -z "$ci_skip" ]]; then
+        if ! reconfigure certus-kernel; then
+            ci_skip="host reconfigure -> certus-kernel failed (see reconfigure-certus-kernel.log)"
         else
-            log "server serving, mailbox ${SHM_PATH} — launching shmq client"
-            f="${LOGDIR}/certus-spdk.log"
-            gpu_mark start "Certus-SPDK"
-            # No CERTUS_SERVER: the shared /dev/shm mailbox at SHM_PATH is the
-            # endpoint (run-bench.sh shares it into the container via --ipc=host).
-            IMAGE="$IMG_SHMQ" \
-            GPU="$GPU" \
-            SHM_PATH="$SHM_PATH" \
-            NUM_CONVS="$NUM_CONVS" \
-            DATASET_HOST="$DATASET_OVERRIDE" \
-            MAX_ROUNDS="$MAX_ROUNDS" \
-            OUTPUT_TOKENS="$OUTPUT_TOKENS" \
-            MAX_MODEL_LEN="$MAX_MODEL_LEN" \
-            MAX_NUM_SEQS="$MAX_NUM_SEQS" \
-            MODEL="$MODEL" \
-            SLAB_SIZE_BYTES="$SLAB_SIZE_BYTES" \
-            TENSOR_PARALLEL_SIZE="$TENSOR_PARALLEL_SIZE" \
-            GPU_MEM_UTIL="$GPU_MEM_UTIL" \
-            GPU_KV_GB="$GPU_KV_GB" \
-            ENFORCE_EAGER="$ENFORCE_EAGER" \
-            WORKLOAD_MODE="$WORKLOAD_MODE" \
-            TRACE_OFFLOAD="$TRACE_OFFLOAD" \
-            TRACE_SUBMIT="$TRACE_SUBMIT" \
-            TRACE_OUT="$LOGDIR" \
-            WORKLOAD_NAME="$WORKLOAD_NAME" \
-            SHAREGPT_MIN_TURNS="$SHAREGPT_MIN_TURNS" \
-            SHAREGPT_MAX_TURNS="$SHAREGPT_MAX_TURNS" \
-            LONGDOC_DOC_TOKENS="$LONGDOC_DOC_TOKENS" \
-            LONGDOC_QUESTIONS="$LONGDOC_QUESTIONS" \
-            LONGDOC_NUM_DOCS="$LONGDOC_NUM_DOCS" \
-            LONGDOC_SEED="$LONGDOC_SEED" \
-            HF_CACHE="$HF_CACHE" \
-            VLLM_ALLOW_LONG_MAX_MODEL_LEN="${VLLM_ALLOW_LONG_MAX_MODEL_LEN:-1}" \
-            PODMAN_STORE="$PODMAN_STORE" \
-            PODMAN_RUNROOT="$PODMAN_RUNROOT" \
-                bash "${REPO_ROOT}/certus-shmq-connector/run-bench.sh" 2>&1 | tee "$f"
-            rc="${PIPESTATUS[0]}"
-            finish_variant "Certus-SPDK" "$rc" "$f"
-            stop_server
+            ci_skip="$(check_1g_pool)"
         fi
+    fi
+
+    # The kernel-block server opens block devices, not PCI addresses: resolve each
+    # BDF in the group to its namespace node. reconfigure certus-kernel has already
+    # stopped any md array on these drives and refused mounted ones; re-check here
+    # so the --format below can only ever reach the named, idle drives.
+    dev_flags=()
+    if [[ -z "$ci_skip" ]]; then
+        for d in "${DEVICE_PCI[@]}"; do
+            _blk=""
+            for _ns in /sys/bus/pci/devices/"$d"/nvme/nvme*/nvme*n*; do
+                [[ -d "$_ns" ]] && { _blk="$(basename "$_ns")"; break; }
+            done
+            if [[ -z "$_blk" || ! -b "/dev/$_blk" ]]; then
+                ci_skip="${d}: no kernel block device (is it on the nvme driver?)"; break
+            fi
+            if lsblk -nro MOUNTPOINTS "/dev/$_blk" 2>/dev/null | grep -q . \
+               || compgen -G "/sys/block/${_blk}/holders/*" >/dev/null; then
+                ci_skip="${d}: /dev/${_blk} is mounted or held by another device (md/dm); refusing to format it"; break
+            fi
+            dev_flags+=(--device-path "/dev/$_blk")
+        done
+    fi
+
+    if [[ -n "$ci_skip" ]]; then
+        record "Certus-iouring" "SKIPPED" "" "" "" "" "" "$ci_skip" ""
+        warn "Certus-iouring SKIPPED: $ci_skip"
+    else
+        log "Certus-iouring drives: ${dev_flags[*]}"
+        run_certus_variant "Certus-iouring" "$IOURING_SERVER_BIN" "${dev_flags[@]}"
     fi
 fi
 

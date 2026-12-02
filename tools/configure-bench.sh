@@ -20,6 +20,7 @@
 #
 # Usage:
 #   sudo ./configure-bench.sh certus                     # Certus (node 0, 16×1G, mem=32G)
+#   sudo ./configure-bench.sh certus-kernel              # Certus io_uring build: same, NVMe on kernel driver
 #   sudo ./configure-bench.sh sharedstorage              # SharedStorage (RAID0+XFS)
 #   sudo MEM_METHOD=cgroup ./configure-bench.sh certus   # Certus, cgroup mem limit (no reboot)
 #   sudo NVME_BDFS="0000:c1:00.0 ..." ./configure-bench.sh certus  # override drive set
@@ -994,6 +995,31 @@ bind_to_nvme() {
     done
 }
 
+# Kernel nvme driver with the drives as bare block devices (certus-kernel). The
+# io_uring server formats them raw, so any md array built on them (e.g. a
+# SharedStorage RAID0 left from an earlier phase) is unmounted and stopped, scoped
+# to NVME_BDFS only. Fails if a drive or partition is still mounted afterwards.
+bind_to_raw_nvme() {
+    bind_to_nvme
+
+    local _blks=() _b _blk
+    for _b in "${NVME_BDFS[@]}"; do _blks+=("$(get_blkdev "$_b")"); done
+    reclaim_member_arrays "${_blks[@]}"
+
+    for _b in "${NVME_BDFS[@]}"; do
+        _blk=$(get_blkdev "$_b")
+        if [[ "$_blk" == "-" ]]; then
+            echo -e "  ${RED}$_b: no block device after binding to nvme${NC}" >&2
+            exit 1
+        fi
+        if lsblk -nro MOUNTPOINTS "/dev/$_blk" 2>/dev/null | grep -q .; then
+            echo -e "  ${RED}$_b: /dev/$_blk (or a partition) is mounted — refusing${NC}" >&2
+            exit 1
+        fi
+    done
+    echo "  All ${#NVME_BDFS[@]} NVMe devices on the kernel nvme driver, unmounted, no md array."
+}
+
 # ============================================================================
 # RAID0 Setup (SharedStorage)
 # ============================================================================
@@ -1146,10 +1172,11 @@ setup_raid() {
 # ============================================================================
 
 usage() {
-    echo "Usage: sudo $0 {certus|sharedstorage|status}"
+    echo "Usage: sudo $0 {certus|certus-kernel|sharedstorage|status}"
     echo
     echo "Modes:"
     echo "  certus         ${CERTUS_HUGEPAGES}×1G hugepages, NVMe → vfio-pci (SPDK)"
+    echo "  certus-kernel  ${CERTUS_HUGEPAGES}×1G hugepages, NVMe → kernel nvme, raw (io_uring build)"
     echo "  sharedstorage  0 hugepages, NVMe → RAID0 + XFS"
     echo "  status         Show current configuration"
     echo
@@ -1170,13 +1197,25 @@ main() {
             show_status
             exit 0
             ;;
-        certus|sharedstorage)
+        certus|certus-kernel|sharedstorage)
             check_root
             ;;
         *)
             usage
             ;;
     esac
+
+    # certus-kernel is the certus memory setup (boot params, cgroup cap, 1G
+    # hugepages for the SPDK DMA pool) with the drives left on the kernel nvme
+    # driver as bare block devices, for the full-kernel-block (io_uring) server.
+    # Every step below except device binding treats it exactly as certus.
+    local nvme_target="vfio"
+    if [[ "$mode" == "certus-kernel" ]]; then
+        mode="certus"
+        nvme_target="kernel"
+    elif [[ "$mode" == "sharedstorage" ]]; then
+        nvme_target="raid"
+    fi
 
     header "Configuring for: $mode"
     if [[ "$MEM_METHOD" == "cgroup" ]]; then
@@ -1188,7 +1227,11 @@ main() {
     if [[ "$mode" == "certus" ]]; then
         echo "  Hugepages: ${CERTUS_HUGEPAGES} × 1G (SPDK DRAM tier)"
         echo "  Regular mem: $((TOTAL_USABLE_GIB - CERTUS_HUGEPAGES)) GiB"
-        echo "  NVMe: vfio-pci (SPDK userspace)"
+        if [[ "$nvme_target" == "kernel" ]]; then
+            echo "  NVMe: kernel nvme, raw block devices (io_uring)"
+        else
+            echo "  NVMe: vfio-pci (SPDK userspace)"
+        fi
     else
         echo "  Hugepages: 0"
         echo "  Regular mem: ${TOTAL_USABLE_GIB} GiB (page cache)"
@@ -1214,7 +1257,9 @@ main() {
     fi
 
     # 3. Configure devices
-    if [[ "$mode" == "certus" ]]; then
+    if [[ "$nvme_target" == "kernel" ]]; then
+        bind_to_raw_nvme
+    elif [[ "$mode" == "certus" ]]; then
         bind_to_vfio
     else
         bind_to_nvme
