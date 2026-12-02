@@ -691,7 +691,11 @@ else
     [[ ${#BDFS[@]} -gt 1 && ${#BDFS[@]} -lt 4 ]] && ND_LIST+=(${#BDFS[@]})
 
     bar1_run() {  # $1=gpu $2=nd $3=numa_mode(local|cross) $4=numa_node_to_pin
-      local g="$1" nd="$2" mode="$3" node="$4" tag="bar1_g${g}_d${nd}_${mode}"
+      # Separate statements: `local` expands every word before assigning any, so
+      # a tag built on the same line would read the outer loop's g/nd and an
+      # unset mode (fatal under set -u).
+      local g="$1" nd="$2" mode="$3" node="$4"
+      local tag="bar1_g${g}_d${nd}_${mode}"
       local pfx=""
       if have numactl && [[ -n "$node" ]]; then pfx="numactl --cpunodebind=${node} --membind=${node}"; fi
       log "nvme-bar1-bench gpu=$g drives=$nd $mode (numa node ${node:-default})"
