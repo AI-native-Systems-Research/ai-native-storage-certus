@@ -154,6 +154,9 @@ YAML="$OUTDIR/hardware_profile_${TAG_SLUG}${DATE}.yaml"
 RAW="$OUTDIR/raw-${TAG_SLUG}${DATE}"        # captured stdout from each tool, for audit
 mkdir -p "$RAW"
 
+# The CUDA/C bench sources and Makefile live next to this script. Resolve that
+# directory before the cd below so the build works wherever the script sits.
+BENCH_SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 cd "$REPO_ROOT" || { echo "cannot cd to repo root" >&2; exit 1; }
 
@@ -447,11 +450,11 @@ fi
 # ===========================================================================
 if [[ "$DETECT_ONLY" != 1 && "$SKIP_BUILD" == 0 ]]; then
   if [[ -n "$NVCC" ]]; then
-    log "Building tools/hw-ceiling benches (nvcc=$NVCC)"
-    make -C tools/hw-ceiling OUTDIR=/tmp NVCC="$NVCC" > "$RAW/build.txt" 2>&1 || warn "make failed (see raw/build.txt)"
+    log "Building $BENCH_SRC_DIR benches (nvcc=$NVCC)"
+    make -C "$BENCH_SRC_DIR" OUTDIR=/tmp NVCC="$NVCC" > "$RAW/build.txt" 2>&1 || warn "make failed (see raw/build.txt)"
   else
     warn "nvcc not found — CUDA benches (Paths 3,4) cannot be built; memcpy still can"
-    make -C tools/hw-ceiling OUTDIR=/tmp /tmp/memcpy_bench >> "$RAW/build.txt" 2>&1 || warn "memcpy build failed"
+    make -C "$BENCH_SRC_DIR" OUTDIR=/tmp /tmp/memcpy_bench >> "$RAW/build.txt" 2>&1 || warn "memcpy build failed"
   fi
 fi
 
