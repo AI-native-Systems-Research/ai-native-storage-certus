@@ -104,3 +104,14 @@ Output files (`warmup_round.csv`, `query_round.csv`, optional PNGs) land in
   connector builds on identical settings (`run_one.sh`, `summarize_runs.py`): image and
   model setup, building each candidate, reading the results, and the pitfalls (GPU NUMA
   node, drives still held by the previous server) that invalidate runs.
+
+## Tier sweep (Certus vs cputier vs DRAM-only)
+
+`run-longdoc-tier-sweep.sh` runs long_doc_qa.py against `vllm serve` for three KV tiers
+(certus-server SPDK tier, vLLM TieringOffloadingSpec CPU+fs, CPUOffloadingSpec DRAM-only),
+3 systems x 2 interleaved passes with cooldowns, and checks the patched vLLM 0.30 scheduler
+md5 in every container before sending load. `SMOKE=1` runs a 4-doc check of all three
+systems. `summarize-longdoc-tier-sweep.py <ROOT>` prints the Markdown summary (TTFT
+percentiles from the client CSVs, KV bytes / tier hit / recompute share from the vLLM
+`/metrics` delta, Certus SSD reads from the certus-server FINAL tier-events line). It is
+the long-doc-qa counterpart of `../kv-offload-otel-replay/run-otel-edf-sweep.sh`.
