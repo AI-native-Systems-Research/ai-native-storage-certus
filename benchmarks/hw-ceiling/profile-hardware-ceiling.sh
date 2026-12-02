@@ -104,6 +104,13 @@ bdf_blockdev() {     # $1 = full BDF -> echoes /dev/nvmeXnY (first namespace) or
   [[ -z "$blk" ]] && blk="$(ls -d "$cdir"/nvme*c*n* 2>/dev/null | head -1)"
   [[ -n "$blk" ]] && echo "/dev/$(basename "$blk")"
 }
+# True if a block device, or any partition on it, is mounted or used by a stacked
+# device (md, dm, lvm, crypt). lsblk lists the whole tree under the disk.
+blockdev_busy() {    # $1 = /dev/nvmeXnY
+  lsblk -nro MOUNTPOINTS "$1" 2>/dev/null | grep -q . && return 0
+  lsblk -nro TYPE "$1" 2>/dev/null | grep -qvE '^(disk|part)$' && return 0
+  return 1
+}
 NVME_N=${#NVME_BDFS[@]}
 for (( i=0; i<NVME_N; i++ )); do
   [[ -z "${NVME_BDFS[$i]:-}" ]] && continue
@@ -123,6 +130,11 @@ for (( i=0; i<NVME_N; i++ )); do
   fi
   NVME_BDFS[$i]="$bdf"
   NVME_DEV_OF[$i]="$(bdf_blockdev "$bdf")"   # "" if currently bound to vfio-pci
+  if [[ -n "${NVME_DEV_OF[$i]}" ]] && blockdev_busy "${NVME_DEV_OF[$i]}"; then
+    echo "error: --nvme ${bdf} (${NVME_DEV_OF[$i]}) is mounted or held by md/dm/lvm — refusing it." >&2
+    echo "       lsblk ${NVME_DEV_OF[$i]}:" >&2; lsblk "${NVME_DEV_OF[$i]}" >&2
+    exit 2
+  fi
 done
 
 # Privilege prefix: empty when already root (e.g. inside the container) or when
@@ -631,10 +643,41 @@ else
   md "Bound via: ${SPDK_SETUP:-<not found>} (PCI_ALLOWED=${BDFS[*]})"
   md '```'; cat "$RAW/spdk-setup.txt" 2>/dev/null >> "$MD"; md '```'
   md ""
+
+  # Verify the binding. setup.sh skips any drive with on-disk metadata (a
+  # partition table, fs signature, ...), and a certus --format leaves its own
+  # GPT, so a drive used by certus-iouring is always skipped. Those drives were
+  # named explicitly with --spdk (documented as destructive) and the parse-time
+  # guard already refused mounted/held ones; re-check, then bind directly.
+  SPDK_BOUND=1
+  for bdf in "${BDFS[@]}"; do
+    drv="$(basename "$(readlink "/sys/bus/pci/devices/${bdf}/driver" 2>/dev/null)" 2>/dev/null)"
+    [[ "$drv" == "vfio-pci" ]] && continue
+    blk="$(bdf_blockdev "$bdf")"
+    if [[ -n "$blk" ]] && blockdev_busy "$blk"; then
+      warn "${bdf} (${blk}) is mounted or held — not binding it to vfio-pci"
+      SPDK_BOUND=0; continue
+    fi
+    log "${bdf}: setup.sh did not bind it (on-disk metadata on ${blk:-?}); binding to vfio-pci directly"
+    $SUDO modprobe vfio-pci 2>/dev/null || true
+    [[ -n "$drv" ]] && echo "$bdf" | $SUDO tee "/sys/bus/pci/devices/${bdf}/driver/unbind" >/dev/null
+    echo vfio-pci | $SUDO tee "/sys/bus/pci/devices/${bdf}/driver_override" >/dev/null
+    echo "$bdf" | $SUDO tee /sys/bus/pci/drivers_probe >/dev/null
+    echo "" | $SUDO tee "/sys/bus/pci/devices/${bdf}/driver_override" >/dev/null
+    drv="$(basename "$(readlink "/sys/bus/pci/devices/${bdf}/driver" 2>/dev/null)" 2>/dev/null)"
+    if [[ "$drv" != "vfio-pci" ]]; then
+      warn "${bdf}: still on '${drv:-none}' after direct bind"
+      SPDK_BOUND=0
+    fi
+  done
+  if [[ "$SPDK_BOUND" != 1 ]]; then
+    warn "not every named drive is on vfio-pci — skipping the SPDK paths (see raw/spdk-setup.txt)"
+    md "_Not every named drive reached vfio-pci (see raw/spdk-setup.txt) — SPDK paths skipped._"; md ""
+  fi
   log "NVMe BDFs (named only): ${BDFS[*]:-none}"
 
   # ---- Path 1 & 2: spdk_nvme_perf read/write matrices ----
-  if [[ -n "$SPDK_PERF" && ${#BDFS[@]} -gt 0 ]]; then
+  if [[ -n "$SPDK_PERF" && ${#BDFS[@]} -gt 0 && "$SPDK_BOUND" == 1 ]]; then
     SIZES=(4096 16384 65536 131072 262144 524288 1048576 2097152 4194304 8388608)
     # Drive-count rungs capped at what's present.
     COUNTS=(1)
@@ -682,7 +725,7 @@ else
   # and GPU 1 (if present). Drive counts capped at the named-device count.
   md "### Path 9: NVMe DMA -> BAR1 microbench (nvme-bar1-bench)"
   md ""
-  if [[ -n "$BAR1_BENCH" ]]; then
+  if [[ -n "$BAR1_BENCH" && "$SPDK_BOUND" == 1 ]]; then
     NGPU="$( (have nvidia-smi && nvidia-smi -L | wc -l) 2>/dev/null || echo 0)"
     # GPUs to test: 0, and 1 if present (skill's topology-best second pairing).
     GPUS=(0); [[ "$NGPU" -ge 2 ]] && GPUS+=(1)
@@ -730,7 +773,11 @@ else
       fi
     done
   else
-    md "_nvme-bar1-bench not built — \`cargo build --release -p nvme-bar1-bench\`. Skipped._"
+    if [[ -z "$BAR1_BENCH" ]]; then
+      md "_nvme-bar1-bench not built — \`cargo build --release -p nvme-bar1-bench\`. Skipped._"
+    else
+      md "_Skipped: not every named drive is on vfio-pci._"
+    fi
   fi
   md ""
 
