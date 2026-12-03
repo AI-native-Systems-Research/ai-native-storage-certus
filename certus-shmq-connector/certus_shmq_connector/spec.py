@@ -345,6 +345,7 @@ class CertusShmqOffloadingSpec(OffloadingSpec):
             ring, kv_regions, block_bytes, executor,
             rank=rank, world_size=self._world_size,
             blocks_per_chunk=self._blocks_per_chunk,
+            tensor_bases=regions,
         )
         if self._blocks_per_chunk > 1:
             # A load starting inside a key needs scratch for the blocks it skips
