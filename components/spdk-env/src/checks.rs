@@ -73,34 +73,58 @@ pub(crate) fn check_vfio_permissions_at(dev_vfio: &str) -> Result<(), SpdkEnvErr
     Ok(())
 }
 
-/// Check that the current user has read access to a path (e.g. a directory).
-fn check_path_readable(path: &Path) -> Result<(), SpdkEnvError> {
-    let uid = unsafe { libc::getuid() };
-    let gid = unsafe { libc::getegid() };
+/// Ask the kernel whether this process may access `path` with `mode`
+/// (`libc::R_OK`, `libc::W_OK`, or both).
+///
+/// Uses `faccessat(2)` with `AT_EACCESS`, the same decision `open(2)` makes
+/// with the effective IDs. It accounts for root (`CAP_DAC_OVERRIDE`),
+/// supplementary groups and ACLs. Comparing the mode bits against the uid and
+/// one gid gets all three wrong: it rejected root on a `0660` IOMMU group
+/// owned by another user, and any user whose matching group is supplementary.
+///
+/// Returns `Ok(false)` when access is denied, and `Err` when the path cannot
+/// be checked at all (e.g. it does not exist).
+fn kernel_allows(path: &Path, mode: libc::c_int) -> std::io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call;
+    // faccessat only reads it and keeps no reference to it.
+    let rc = unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode, libc::AT_EACCESS) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EACCES | libc::EPERM | libc::EROFS) => Ok(false),
+        _ => Err(err),
+    }
+}
 
-    match fs::metadata(path) {
-        Ok(meta) => {
-            let mode = meta.mode();
-            let file_uid = meta.uid();
-            let file_gid = meta.gid();
-
-            let has_access = if uid == file_uid {
-                mode & 0o400 == 0o400
-            } else if gid == file_gid {
-                mode & 0o040 == 0o040
-            } else {
-                mode & 0o004 == 0o004
-            };
-
-            if !has_access {
-                return Err(SpdkEnvError::PermissionDenied(format!(
-                    "{} (need read for uid={uid}, gid={gid}; current mode={mode:04o}, \
-                     owner={file_uid}:{file_gid}). Consider adding your user to the \
-                     appropriate group or configuring udev rules.",
-                    path.display()
-                )));
-            }
-            Ok(())
+/// Check that the current process may access `path` with `mode`; `need` names
+/// the access ("read", "read+write") in the error message.
+fn check_access(path: &Path, mode: libc::c_int, need: &str) -> Result<(), SpdkEnvError> {
+    match kernel_allows(path, mode) {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            // SAFETY: geteuid/getegid take no arguments and cannot fail.
+            let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+            let detail = fs::metadata(path).map_or_else(
+                |_| String::new(),
+                |m| {
+                    format!(
+                        "; current mode={:04o}, owner={}:{}",
+                        m.mode(),
+                        m.uid(),
+                        m.gid()
+                    )
+                },
+            );
+            Err(SpdkEnvError::PermissionDenied(format!(
+                "{} (need {need} for euid={uid}, egid={gid}{detail}). Consider adding \
+                 your user to the appropriate group or configuring udev rules.",
+                path.display()
+            )))
         }
         Err(e) => Err(SpdkEnvError::PermissionDenied(format!(
             "cannot stat {}: {e}",
@@ -109,43 +133,14 @@ fn check_path_readable(path: &Path) -> Result<(), SpdkEnvError> {
     }
 }
 
-/// Check that the current user has read+write access to a path.
+/// Check that the current process may read a path (e.g. a directory).
+fn check_path_readable(path: &Path) -> Result<(), SpdkEnvError> {
+    check_access(path, libc::R_OK, "read")
+}
+
+/// Check that the current process may read and write a path.
 fn check_path_rw(path: &Path) -> Result<(), SpdkEnvError> {
-    let uid = unsafe { libc::getuid() };
-    let gid = unsafe { libc::getegid() };
-
-    match fs::metadata(path) {
-        Ok(meta) => {
-            let mode = meta.mode();
-            let file_uid = meta.uid();
-            let file_gid = meta.gid();
-
-            let has_access = if uid == file_uid {
-                // Owner: check owner read+write bits.
-                mode & 0o600 == 0o600
-            } else if gid == file_gid {
-                // Group: check group read+write bits.
-                mode & 0o060 == 0o060
-            } else {
-                // Other: check other read+write bits.
-                mode & 0o006 == 0o006
-            };
-
-            if !has_access {
-                return Err(SpdkEnvError::PermissionDenied(format!(
-                    "{} (need read+write for uid={uid}, gid={gid}; current mode={mode:04o}, \
-                     owner={file_uid}:{file_gid}). Consider adding your user to the \
-                     appropriate group or configuring udev rules.",
-                    path.display()
-                )));
-            }
-            Ok(())
-        }
-        Err(e) => Err(SpdkEnvError::PermissionDenied(format!(
-            "cannot stat {}: {e}",
-            path.display()
-        ))),
-    }
+    check_access(path, libc::R_OK | libc::W_OK, "read+write")
 }
 
 /// Verify that hugepages are available for DPDK.
@@ -189,6 +184,13 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
+
+    // Root bypasses mode bits (CAP_DAC_OVERRIDE), as open(2) does, so tests
+    // that expect a denial from mode bits alone cannot hold when run as root.
+    fn running_as_root() -> bool {
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
 
     // --- check_vfio_available ---
 
@@ -424,6 +426,9 @@ mod tests {
 
     #[test]
     fn vfio_permissions_container_no_access() {
+        if running_as_root() {
+            return; // root may open it regardless of mode bits
+        }
         let tmp = TempDir::new().unwrap();
         let dev_vfio = tmp.path().join("vfio");
         fs::create_dir(&dev_vfio).unwrap();
@@ -443,6 +448,9 @@ mod tests {
 
     #[test]
     fn vfio_permissions_iommu_group_no_access() {
+        if running_as_root() {
+            return; // root may open it regardless of mode bits
+        }
         let tmp = TempDir::new().unwrap();
         let dev_vfio = tmp.path().join("vfio");
         fs::create_dir(&dev_vfio).unwrap();
@@ -460,6 +468,9 @@ mod tests {
 
     #[test]
     fn vfio_permissions_error_includes_uid_gid() {
+        if running_as_root() {
+            return; // root may open it regardless of mode bits
+        }
         let tmp = TempDir::new().unwrap();
         let dev_vfio = tmp.path().join("vfio");
         fs::create_dir(&dev_vfio).unwrap();
@@ -477,6 +488,9 @@ mod tests {
 
     #[test]
     fn vfio_permissions_error_includes_udev_hint() {
+        if running_as_root() {
+            return; // root may open it regardless of mode bits
+        }
         let tmp = TempDir::new().unwrap();
         let dev_vfio = tmp.path().join("vfio");
         fs::create_dir(&dev_vfio).unwrap();
@@ -493,6 +507,9 @@ mod tests {
 
     #[test]
     fn vfio_permissions_read_only_insufficient() {
+        if running_as_root() {
+            return; // root may open it regardless of mode bits
+        }
         let tmp = TempDir::new().unwrap();
         let dev_vfio = tmp.path().join("vfio");
         fs::create_dir(&dev_vfio).unwrap();
@@ -509,6 +526,9 @@ mod tests {
 
     #[test]
     fn vfio_permissions_write_only_insufficient() {
+        if running_as_root() {
+            return; // root may open it regardless of mode bits
+        }
         let tmp = TempDir::new().unwrap();
         let dev_vfio = tmp.path().join("vfio");
         fs::create_dir(&dev_vfio).unwrap();
@@ -550,5 +570,35 @@ mod tests {
         let err = result.unwrap_err();
         assert!(matches!(err, SpdkEnvError::PermissionDenied(_)));
         assert!(err.to_string().contains("cannot stat"));
+    }
+
+    // --- check_path_rw / check_path_readable ---
+
+    #[test]
+    fn path_rw_mode_zero_denied_unless_root() {
+        // Root may open a 0000 file, as it may open a 0660 IOMMU group owned by
+        // another user; the check must agree with open(2) either way.
+        let dir = TempDir::new().unwrap();
+        let f = dir.path().join("group");
+        fs::write(&f, b"").unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o000)).unwrap();
+        let res = check_path_rw(&f);
+        if running_as_root() {
+            assert!(res.is_ok(), "root must pass: {res:?}");
+        } else {
+            let msg = res.unwrap_err().to_string();
+            assert!(msg.contains("need read+write"), "{msg}");
+            assert!(msg.contains("mode=100000"), "{msg}"); // S_IFREG | 0000
+        }
+    }
+
+    #[test]
+    fn path_rw_read_only_denied_unless_root() {
+        let dir = TempDir::new().unwrap();
+        let f = dir.path().join("group");
+        fs::write(&f, b"").unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(check_path_rw(&f).is_ok(), running_as_root());
+        assert!(check_path_readable(&f).is_ok());
     }
 }
