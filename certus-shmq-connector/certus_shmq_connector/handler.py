@@ -30,7 +30,9 @@ from dataclasses import dataclass
 from . import compat as _compat
 from .compat import (
     gpu_block_ids,
+    gpu_blocks_from_device_pointers,
     gpu_first_block_index,
+    is_device_pointers,
     make_transfer_result,
     worker_base_class,
 )
@@ -436,8 +438,13 @@ def _build_worker_class():
             rank: int = 0,
             world_size: int = 1,
             blocks_per_chunk: int = 1,
+            tensor_bases: list[tuple[int, int]] | None = None,
         ):
             self._ring = ring
+            # (data_ptr, stride_bytes) per KV tensor, as extract_gpu_ptrs returned
+            # them: 0.34+ hands the worker device pointers, which are mapped back to
+            # block ids against these (compat.gpu_blocks_from_device_pointers).
+            self._tensor_bases = list(tensor_bases or [])
             self._kv_regions = kv_regions
             self._block_size_bytes = int(block_size_bytes)
             self._executor = executor
@@ -686,26 +693,42 @@ def _build_worker_class():
             # lost and wait() cannot block on a Future that will never resolve.
             self._gate.close()
 
-        # ── 0.26 explicit-direction interface ──
+        # ── 0.26+ explicit-direction interface ──
+
+        def _gpu_side(self, gpu):
+            """GPU block ids and first-block index from the GPU side of a transfer:
+            a ``GPULoadStoreSpec`` (0.26-0.30) or ``DevicePointers`` (0.34+)."""
+            if is_device_pointers(gpu):
+                if not self._tensor_bases:
+                    raise RuntimeError(
+                        "certus-shmq: vLLM passed device pointers, but the worker was "
+                        "built without its KV tensors' base addresses"
+                    )
+                return gpu_blocks_from_device_pointers(gpu, self._tensor_bases)
+            return gpu_block_ids(gpu), gpu_first_block_index(gpu)
 
         def submit_store(self, job_id: int, src_spec, dst_spec) -> bool:
-            """Async GPU -> Certus (0.26). src=GPU spec, dst=Certus spec."""
-            block_ids = gpu_block_ids(src_spec)
+            """Async GPU -> Certus. src = the GPU side (a GPU spec, or device
+            pointers on 0.34+), dst = the Certus spec."""
+            block_ids, first = self._gpu_side(src_spec)
             if _SUBMIT_TRACE:
                 _submit_trace("submit_store", job_id, len(block_ids), len(dst_spec.keys))
             return self._submit(
                 job_id, block_ids, dst_spec.keys, self._do_store, _STORE_TYPE,
-                gpu_first_block_index(src_spec) % self._blocks_per_chunk,
+                first % self._blocks_per_chunk,
             )
 
-        def submit_load(self, job_id: int, src_spec, dst_spec) -> bool:
-            """Async Certus -> GPU (0.26). src=Certus spec, dst=GPU spec."""
-            block_ids = gpu_block_ids(dst_spec)
+        def submit_load(self, job_id: int, src_spec, dst_spec, expedited: bool = False) -> bool:
+            """Async Certus -> GPU. src = the Certus spec, dst = the GPU side (a GPU
+            spec, or device pointers on 0.34+). ``expedited`` (0.34+) asks for the
+            load ahead of queued work; the connector's loads already go through the
+            ready gate as soon as vLLM's stream passes their mark, so it is ignored."""
+            block_ids, first = self._gpu_side(dst_spec)
             if _SUBMIT_TRACE:
                 _submit_trace("submit_load", job_id, len(block_ids), len(src_spec.keys))
             return self._submit(
                 job_id, block_ids, src_spec.keys, self._do_load, _LOAD_TYPE,
-                gpu_first_block_index(dst_spec) % self._blocks_per_chunk,
+                first % self._blocks_per_chunk,
             )
 
         # ── ≤0.24 medium-pair interface ──

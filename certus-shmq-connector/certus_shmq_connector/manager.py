@@ -722,8 +722,10 @@ class ShmqCertusOffloadingManager(OffloadingManager):
     # ── store ──
 
     def prepare_store(
-        self, keys: Iterable[OffloadKey], req_context=None
+        self, keys: Iterable[OffloadKey], req_context=None, *, trigger=None
     ) -> PrepareStoreOutput | None:
+        # ``trigger`` (0.34+ StoreTrigger: why the scheduler is storing) does not
+        # change what certus stores, so it is accepted and not read.
         keys_list = list(keys)
         int_keys = _keys_to_u64s(keys_list)
         session_id = _session_id_to_u64(req_context)
@@ -843,7 +845,8 @@ class ShmqCertusOffloadingManager(OffloadingManager):
             self._store_drop_log_next = self._store_dropped_blocks * 2
 
     def complete_store(
-        self, keys: Iterable[OffloadKey], req_context=None, success: bool = True
+        self, keys: Iterable[OffloadKey], req_context=None, success: bool = True,
+        *, trigger=None,
     ) -> None:
         keys = list(keys)  # read more than once: the commit, its group, the store event
         int_keys = _keys_to_u64s(keys)
