@@ -47,14 +47,18 @@
 #   --tag TAG        Embed TAG in the output filenames so they correlate with a bench
 #                    sweep run (e.g. --tag 3-drive -> hardware_profile_3-drive_2024-10-28.yaml).
 #   --fio-runtime N  Seconds per fio run (default 5).
+#   --fio-engine E   fio ioengine (io_uring, libaio, psync). Default: the first of
+#                    io_uring, libaio, psync that works on this host.
 #   --detect-only    Only Steps 1-3 (platform detect + cpu features + nvme inspect). No benches.
 #   --skip-build     Do not attempt to compile the CUDA/C benches.
 #   --total-bytes N  nvme-bar1-bench total bytes per drive (default 2147483648 = 2GiB).
 #   -h, --help       This help.
 #
 # fio note: Path F runs fio over the KERNEL driver (the block node derived from
-# the BDF), so it needs NO vfio rebind and is read-only unless --fio-write. The
-# SPDK paths need the drives on vfio-pci and only run with --spdk.
+# the BDF), so it needs NO vfio rebind and is read-only unless --fio-write. It
+# runs the same matrix as spdk_nvme_perf (1/2/4/... drives at once, 4K-8M, QD
+# 16/32) so the kernel and SPDK ceilings compare point for point. The SPDK paths
+# need the drives on vfio-pci and only run with --spdk.
 #
 # Run from the repo root (it resolves paths relative to the repo).
 
@@ -71,6 +75,7 @@ SKIP_BUILD=0
 TOTAL_BYTES=2147483648
 FIO_WRITE=0          # fio sequential WRITE is destructive to raw devices — opt-in only
 FIO_RUNTIME=5        # seconds per fio run
+FIO_ENGINE=""        # --fio-engine; empty = first working of io_uring, libaio, psync
 TAG=""               # --tag: embed in output filenames for sweep correlation
 
 while [[ $# -gt 0 ]]; do
@@ -82,6 +87,7 @@ while [[ $# -gt 0 ]]; do
     --total-bytes)  TOTAL_BYTES="$2"; shift 2 ;;
     --fio-write)    FIO_WRITE=1; shift ;;   # DESTROYS raw-device data on named drives
     --fio-runtime)  FIO_RUNTIME="$2"; shift 2 ;;
+    --fio-engine)   FIO_ENGINE="$2"; shift 2 ;;
     --tag)          TAG="$2"; shift 2 ;;
     -h|--help)      sed -n '2,62p' "$0"; exit 0 ;;
     -*)             echo "unknown option: $1" >&2; exit 2 ;;
@@ -584,24 +590,36 @@ elif [[ ${#FIO_DEVS[@]} -eq 0 ]]; then
   md "_Named BDFs have no kernel block node (bound to vfio-pci?) — fio path skipped._"
 elif [[ -z "$FIO" ]]; then
   md "_fio not found — skipped._"
-else
+fi
+FIO_ENG=""
+if [[ "$HAVE_NVME" == 1 && ${#FIO_DEVS[@]} -gt 0 && -n "$FIO" ]]; then
   # Pick an ioengine that actually WORKS here, by test-running a 1-op probe — not
   # by --enghelp, which lists engines that fail at runtime (libaio may be a missing
   # plugin; io_uring may be disabled via kernel.io_uring_disabled on hardened hosts).
-  # Prefer async (libaio/io_uring) for true QD>1; fall back to psync, which needs no
-  # plugin or special syscall and still gives the sequential bandwidth ceiling.
+  # io_uring first: it is what certus's kernel block backend uses, so its ceiling
+  # is the one that backend is measured against. psync is the last resort (no real
+  # queue depth, but still the sequential bandwidth ceiling).
   probe_eng() {
     $SUDO "$FIO" --name=probe --ioengine="$1" --filename=/dev/null --rw=read \
          --bs=4k --size=4k --loops=1 >/dev/null 2>&1
   }
-  FIO_ENG=""
-  for cand in libaio io_uring psync; do
-    if probe_eng "$cand"; then FIO_ENG="$cand"; break; fi
-  done
-  FIO_ENG="${FIO_ENG:-psync}"
-  [[ "$FIO_ENG" == psync ]] && FIO_QD=1 || FIO_QD=32   # psync has no real queue depth
-  log "fio ioengine: $FIO_ENG (iodepth $FIO_QD)"
-  md "fio ioengine: \`$FIO_ENG\` (iodepth $FIO_QD)"; md ""
+  if [[ -n "$FIO_ENGINE" ]]; then
+    probe_eng "$FIO_ENGINE" && FIO_ENG="$FIO_ENGINE"
+  else
+    for cand in io_uring libaio psync; do
+      if probe_eng "$cand"; then FIO_ENG="$cand"; break; fi
+    done
+  fi
+  if [[ -z "$FIO_ENG" ]]; then
+    warn "fio ioengine '${FIO_ENGINE:-any}' does not work here (io_uring disabled? see kernel.io_uring_disabled) — fio path skipped"
+    md "_fio ioengine \`${FIO_ENGINE:-any}\` does not work on this host — fio path skipped._"
+  fi
+fi
+if [[ -n "$FIO_ENG" ]]; then
+  if [[ "$FIO_ENG" == psync ]]; then FIO_QDS=(1); else FIO_QDS=(16 32); fi
+  echo "$FIO_ENG" > "$RAW/fio_engine.txt"
+  log "fio ioengine: $FIO_ENG (iodepth ${FIO_QDS[*]})"
+  md "fio ioengine: \`$FIO_ENG\` (iodepth ${FIO_QDS[*]})"; md ""
   # Workloads: read always; write only on explicit opt-in.
   FIO_RW=(read)
   [[ "$FIO_WRITE" == 1 ]] && FIO_RW+=(write)
@@ -610,44 +628,59 @@ else
     md ""
     warn "fio WRITE enabled (--fio-write): this overwrites raw data on ${FIO_DEVS[*]}"
   fi
-  md "Devices: \`${FIO_DEVS[*]}\`  |  block sizes: 4k 64k 128k 1M  |  QD ${FIO_QD}  |  ${FIO_RUNTIME}s each"
+  # Same rungs and sizes as the spdk_nvme_perf matrix below.
+  FIO_SIZES=(4096 16384 65536 131072 262144 524288 1048576 2097152 4194304 8388608)
+  FIO_COUNTS=(1)
+  [[ ${#FIO_DEVS[@]} -ge 2 ]] && FIO_COUNTS+=(2)
+  [[ ${#FIO_DEVS[@]} -ge 4 ]] && FIO_COUNTS+=(4)
+  [[ ${#FIO_DEVS[@]} -ge 6 ]] && FIO_COUNTS+=(6)
+  [[ ${#FIO_DEVS[@]} -gt 6 ]] && FIO_COUNTS+=(${#FIO_DEVS[@]})
+  md "Devices: \`${FIO_DEVS[*]}\`  |  ${FIO_RUNTIME}s per point. A multi-drive point is one fio run with one job per drive, reported as their aggregate (\`--group_reporting\`)."
   md ""
-  md "| device | rw | block | GB/s | IOPS | avg lat us |"
-  md "|--------|----|------:|-----:|-----:|-----------:|"
-  for dev in "${FIO_DEVS[@]}"; do
-    for rw in "${FIO_RW[@]}"; do
-      for bs in 4k 64k 128k 1M; do
-        tag="fio_$(basename "$dev")_${rw}_${bs}"
-        # --direct=1 bypasses page cache (raw device ceiling); JSON for clean parse.
-        if $SUDO "$FIO" --name="$tag" --filename="$dev" --rw="$rw" --bs="$bs" \
-              --direct=1 --ioengine="$FIO_ENG" --iodepth="$FIO_QD" --runtime="$FIO_RUNTIME" \
-              --time_based --output-format=json > "$RAW/${tag}.json" 2>"$RAW/${tag}.err"; then
-          # Parse one job's read or write block from fio JSON (stdlib only). fio may
-          # print non-JSON warnings (e.g. "cache invalidation ... Permission denied")
-          # before the JSON, so start parsing at the first '{'.
-          read -r gbps iops lat < <(python3 - "$RAW/${tag}.json" "$rw" <<'PY'
+  for rw in "${FIO_RW[@]}"; do
+    md "### Path F: NVMe sequential ${rw} (fio ${FIO_ENG}, kernel driver)"
+    md ""
+    md "| drives | block | QD | GB/s | IOPS | avg lat us |"
+    md "|-------:|------:|---:|-----:|-----:|-----------:|"
+    for nd in "${FIO_COUNTS[@]}"; do
+      jobs=(); for ((i=0;i<nd;i++)); do jobs+=( --name="d${i}" --filename="${FIO_DEVS[$i]}" ); done
+      for o in "${FIO_SIZES[@]}"; do
+        for qd in "${FIO_QDS[@]}"; do
+          tag="fio_${rw}_d${nd}_o${o}_q${qd}"
+          # Options before the first --name are global (apply to every job).
+          # --direct=1 bypasses page cache (raw device ceiling); JSON for clean parse.
+          if $SUDO "$FIO" --rw="$rw" --bs="$o" --direct=1 --ioengine="$FIO_ENG" \
+                --iodepth="$qd" --runtime="$FIO_RUNTIME" --time_based --group_reporting \
+                --output-format=json "${jobs[@]}" > "$RAW/${tag}.json" 2>"$RAW/${tag}.err"; then
+            # Parse the aggregate read or write block from fio JSON (stdlib only).
+            # fio may print non-JSON warnings (e.g. "cache invalidation ...
+            # Permission denied") before the JSON, so start parsing at the first '{'.
+            read -r gbps iops lat < <(python3 - "$RAW/${tag}.json" "$rw" <<'FIOJSON'
 import json,sys
 try:
     txt=open(sys.argv[1]).read()
     i=txt.find("{")
     d=json.loads(txt[i:]) if i>=0 else {}
-    j=d["jobs"][0][sys.argv[2]]
+    j=d["jobs"][0][sys.argv[2]]                  # group_reporting: one aggregate job
     bw_kibps=j.get("bw",0)                       # fio reports bw in KiB/s
     gbps=bw_kibps*1024/1e9                        # -> decimal GB/s
     lat=j.get("lat_ns",{}).get("mean",0)/1000.0   # ns -> us
     print(f"{gbps:.2f} {int(j.get('iops',0))} {lat:.1f}")
 except Exception:
     print("? ? ?")
-PY
+FIOJSON
 )
-          md "| $(basename "$dev") | $rw | $bs | ${gbps} | ${iops} | ${lat} |"
-          echo "$(basename "$dev"),${rw},${bs},${gbps},${iops},${lat}" >> "$RAW/fio_results.csv"
-        else
-          md "| $(basename "$dev") | $rw | $bs | FAIL | - | - |"
-          warn "fio $tag failed (see raw/${tag}.err)"
-        fi
+            md "| $nd | $o | $qd | ${gbps} | ${iops} | ${lat} |"
+            # sidecar for the YAML emitter: rw,drives,size,qd,gbps,iops,lat
+            echo "${rw},${nd},${o},${qd},${gbps},${iops},${lat}" >> "$RAW/fio_results.csv"
+          else
+            md "| $nd | $o | $qd | FAIL | - | - |"
+            warn "fio $tag failed (see raw/${tag}.err)"
+          fi
+        done
       done
     done
+    md ""
   done
 fi
 md ""
@@ -1000,26 +1033,32 @@ out.append(f"  same_numa_gbps: {same if same is not None else 'null'}")
 out.append(f"  cross_numa_gbps: {cross if cross is not None else 'null'}")
 out.append("")
 
-# --- fio kernel-driver NVMe (Path F): peak GB/s per device per rw ---
+# --- fio kernel-driver NVMe (Path F): peak GB/s per drive count per rw ---
 fcsv=os.path.join(raw,"fio_results.csv")
-if os.path.exists(fcsv):
-    # dev,rw,bs,gbps,iops,lat  -> peak gbps per (dev,rw)
+def fio_peaks():
+    # rw,drives,size,qd,gbps,iops,lat -> {(rw,drives): peak gbps over size and QD}
     peak={}
+    if not os.path.exists(fcsv): return peak
     for ln in open(fcsv):
         f=ln.strip().split(",")
-        if len(f)>=4:
-            try: g=float(f[3])
+        if len(f)>=5:
+            try: k=(f[0],int(f[1])); g=float(f[4])
             except ValueError: continue
-            peak[(f[0],f[1])]=max(peak.get((f[0],f[1]),0.0),g)
-    if peak:
-        out.append("fio_nvme_kernel:")
-        devs=sorted({d for (d,_) in peak})
-        for d in devs:
-            out.append(f"  {d}:")
-            for rw in ("read","write"):
-                if (d,rw) in peak:
-                    out.append(f"    peak_{rw}_gbps: {peak[(d,rw)]:.2f}")
-        out.append("")
+            peak[k]=max(peak.get(k,0.0),g)
+    return peak
+fpk=fio_peaks()
+if fpk:
+    eng_f=os.path.join(raw,"fio_engine.txt")
+    eng=open(eng_f).read().strip() if os.path.exists(eng_f) else "unknown"
+    out.append("fio_nvme_kernel:")
+    out.append(f"  ioengine: {eng}")
+    for rw in ("read","write"):
+        ds=sorted(d for (r,d) in fpk if r==rw)
+        if ds:
+            out.append(f"  {rw}_gbps:")
+            for d in ds:
+                out.append(f"    {d}_drive: {fpk[(rw,d)]:.2f}")
+    out.append("")
 
 # --- cpu_features from check-amd-proc-features.py text ---
 cf=os.path.join(raw,"cpu-features.txt")
@@ -1161,25 +1200,13 @@ def nvme_best(workload,d):
                 if int(f[1])==d and int(f[3])==32: xs.append(float(f[4]))
             except ValueError: pass
     return max(xs) if xs else None
-def fio_peak_read():
-    # Best single-device fio READ GB/s (1-drive ceiling) from fio_results.csv.
-    if not os.path.exists(fcsv): return None
-    xs=[]
-    for ln in open(fcsv):
-        f=ln.strip().split(",")
-        if len(f)>=4 and f[1]=="read":
-            try: xs.append(float(f[3]))
-            except ValueError: pass
-    return max(xs) if xs else None
-# NVMe read ceiling at a drive count: prefer SPDK (true multi-drive aggregate);
-# else fall back to the fio single-device read peak (valid only for the 1-drive
-# rung — fio here benches one device, so no aggregate claim beyond that).
+# NVMe read ceiling at a drive count: prefer SPDK; else fall back to the fio
+# kernel-driver aggregate at the same drive count.
 def nvme_read_ceiling(d):
     nv=nvme_best("read",d)
     if nv is not None: return (nv,"spdk")
-    if d==1:
-        fp=fio_peak_read()
-        if fp is not None: return (fp,"fio")
+    fp=fpk.get(("read",d))
+    if fp is not None: return (fp,"fio")
     return (None,None)
 cl=["ceilings:"]
 if h2d_peak_g0: cl.append(f"  warm_gpu0_peak_gbps: {h2d_peak_g0}")
@@ -1271,7 +1298,7 @@ if md_path:
         any_nvme=True
         cap=min(nv,h2d_peak_g0) if h2d_peak_g0 else nv
         if h2d_peak_g0 and h2d_peak_g0<nv: bound="H2D PCIe"
-        else: bound=("NVMe (fio, 1 dev)" if src=="fio" else "NVMe aggregate")
+        else: bound=("NVMe aggregate (fio, kernel)" if src=="fio" else "NVMe aggregate (SPDK)")
         m.append(f"| {d} | {fmt(cap)} | {bound} |")
     if not any_nvme: m.append("| _(no NVMe data — run with --nvme, or --spdk)_ | | |")
     m.append("")
