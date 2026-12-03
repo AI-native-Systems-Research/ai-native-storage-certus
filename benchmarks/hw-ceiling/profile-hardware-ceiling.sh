@@ -197,6 +197,43 @@ SPDK_SETUP="$(first_of deps/spdk/scripts/setup.sh deps/spdk-build/../scripts/set
 BAR1_BENCH="$(first_of target/release/nvme-bar1-bench 2>/dev/null)"
 GDSIO="$(command -v gdsio 2>/dev/null || first_of /usr/local/cuda*/gds/tools/gdsio 2>/dev/null)"
 GDRCOPY_BW="$(command -v gdrcopy_copybw 2>/dev/null || first_of /usr/local/gdrcopy*/bin/gdrcopy_copybw 2>/dev/null)"
+# GDRCopy as committed in this repo: libgdrapi.so.2, the gdrdrv module and the
+# test binaries, built for the bench hosts' kernel. Nothing installs them on the
+# loader path, so nvme-bar1-bench and gdrcopy_copybw need GDR_LIBDIR.
+GDR_DIR="${REPO_ROOT}/kernel/modules/gdrcopy"
+GDR_LIBDIR=""
+[[ -e "${GDR_DIR}/src/libgdrapi.so.2" ]] && GDR_LIBDIR="${GDR_DIR}/src"
+[[ -z "$GDRCOPY_BW" ]] && GDRCOPY_BW="$(first_of "${GDR_DIR}/tests/gdrcopy_copybw" 2>/dev/null)"
+GDR_LD_PATH="${GDR_LIBDIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+
+# libgdrapi opens /dev/gdrdrv, created by the gdrdrv kernel module. If it is
+# absent, load the repo's module once, but only when it was built for the
+# running kernel; otherwise say how to rebuild it.
+GDRDRV_STATE=""   # "" = not tried, "ok", or "fail"
+ensure_gdrdrv() {
+  if [[ -n "$GDRDRV_STATE" ]]; then [[ "$GDRDRV_STATE" == ok ]]; return; fi
+  GDRDRV_STATE=fail
+  if [[ -e /dev/gdrdrv ]]; then GDRDRV_STATE=ok; return 0; fi
+  local ko="${GDR_DIR}/src/gdrdrv/gdrdrv.ko" vm major
+  if [[ ! -f "$ko" ]]; then
+    warn "gdrdrv not loaded and ${ko} not built (make -C ${GDR_DIR} driver)"; return 1
+  fi
+  vm="$(modinfo -F vermagic "$ko" 2>/dev/null | awk '{print $1}')"
+  if [[ "$vm" != "$(uname -r)" ]]; then
+    warn "gdrdrv.ko is built for kernel ${vm:-?} but $(uname -r) is running; rebuild it (make -C ${GDR_DIR} driver)"
+    return 1
+  fi
+  log "loading gdrdrv from ${ko}"
+  if ! grep -qw gdrdrv /proc/devices; then
+    $SUDO insmod "$ko" dbg_enabled=0 info_enabled=0 use_persistent_mapping=1 \
+      || { warn "insmod gdrdrv failed (see dmesg)"; return 1; }
+  fi
+  major="$(awk '$2=="gdrdrv"{print $1}' /proc/devices)"
+  [[ -n "$major" ]] || { warn "gdrdrv loaded but has no /proc/devices entry"; return 1; }
+  $SUDO mknod /dev/gdrdrv c "$major" 0 && $SUDO chmod a+rw /dev/gdrdrv \
+    || { warn "could not create /dev/gdrdrv"; return 1; }
+  GDRDRV_STATE=ok
+}
 FIO="$(command -v fio 2>/dev/null)"
 
 # NVMe paths run only against explicitly named devices.
@@ -521,10 +558,12 @@ run_bench /tmp/cuda_d2d_test "6. GPU D2D — cudaMemcpyDeviceToDevice (Path 4)" 
 # PATH 5 — GDRCopy CPU<->BAR1 (diagnostic)
 # ===========================================================================
 md "## 7. GDRCopy CPU<->BAR1 (Path 5)"; md ""
-if [[ -n "$GDRCOPY_BW" ]]; then
+if [[ -n "$GDRCOPY_BW" ]] && ensure_gdrdrv; then
   log "Running gdrcopy_copybw"
-  "$GDRCOPY_BW" > "$RAW/gdrcopy.txt" 2>&1 || warn "gdrcopy_copybw failed"
+  LD_LIBRARY_PATH="$GDR_LD_PATH" "$GDRCOPY_BW" > "$RAW/gdrcopy.txt" 2>&1 || warn "gdrcopy_copybw failed"
   md '```'; cat "$RAW/gdrcopy.txt" >> "$MD"; md '```'
+elif [[ -n "$GDRCOPY_BW" ]]; then
+  md "_gdrdrv is not available (see the run's warnings) — gdrcopy_copybw skipped._"
 else
   md "_gdrcopy_copybw not found — skipped. Build from kernel/modules/gdrcopy/tests if needed._"
 fi
@@ -725,7 +764,7 @@ else
   # and GPU 1 (if present). Drive counts capped at the named-device count.
   md "### Path 9: NVMe DMA -> BAR1 microbench (nvme-bar1-bench)"
   md ""
-  if [[ -n "$BAR1_BENCH" && "$SPDK_BOUND" == 1 ]]; then
+  if [[ -n "$BAR1_BENCH" && "$SPDK_BOUND" == 1 ]] && ensure_gdrdrv; then
     NGPU="$( (have nvidia-smi && nvidia-smi -L | wc -l) 2>/dev/null || echo 0)"
     # GPUs to test: 0, and 1 if present (skill's topology-best second pairing).
     GPUS=(0); [[ "$NGPU" -ge 2 ]] && GPUS+=(1)
@@ -742,7 +781,8 @@ else
       local pfx=""
       if have numactl && [[ -n "$node" ]]; then pfx="numactl --cpunodebind=${node} --membind=${node}"; fi
       log "nvme-bar1-bench gpu=$g drives=$nd $mode (numa node ${node:-default})"
-      if $SUDO $pfx "$BAR1_BENCH" --drive-count "$nd" --gpu "$g" \
+      # sudo drops LD_LIBRARY_PATH, so pass it through env.
+      if $SUDO env "LD_LIBRARY_PATH=${GDR_LD_PATH}" $pfx "$BAR1_BENCH" --drive-count "$nd" --gpu "$g" \
            --chunk-size 131072 --total-bytes "$TOTAL_BYTES" --queue-depth 32 --iterations 3 \
            > "$RAW/${tag}.txt" 2>&1; then
         md "#### GPU ${g}, ${nd} drive(s), ${mode}-NUMA (pinned node ${node:-default})"
@@ -775,8 +815,10 @@ else
   else
     if [[ -z "$BAR1_BENCH" ]]; then
       md "_nvme-bar1-bench not built — \`cargo build --release -p nvme-bar1-bench\`. Skipped._"
-    else
+    elif [[ "$SPDK_BOUND" != 1 ]]; then
       md "_Skipped: not every named drive is on vfio-pci._"
+    else
+      md "_Skipped: gdrdrv is not available (see the run's warnings)._"
     fi
   fi
   md ""
