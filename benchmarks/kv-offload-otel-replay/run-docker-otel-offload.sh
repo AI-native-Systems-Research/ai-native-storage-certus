@@ -44,7 +44,7 @@ if [[ -n "${PROM_PORT:-}" ]]; then
   LOG_STATS="${LOG_STATS:-1}"     # 1 = register vLLM metrics (empty /metrics otherwise)
   PROM_ARGS=(-p "${PROM_PORT}:${PROM_PORT}" -e "PROM_PORT=${PROM_PORT}" -e "LOG_STATS=${LOG_STATS}")
   if [[ -n "${DRIVER_SRC:-}" ]]; then
-    for f in run_otel_replay.py run_otel_async.py otel_corpus.py \
+    for f in run_otel_replay.py run_otel_async.py otel_corpus.py otel_edf.py weka_corpus.py \
              run_multiturn_common.py run_multiturn_async.py; do
       [[ -f "${DRIVER_SRC}/${f}" ]] && PROM_ARGS+=(-v "${DRIVER_SRC}/${f}:/workspace/bench/${f}:z")
     done
@@ -84,4 +84,7 @@ fi
 
 # ── CPUOffload (default): pinned host RAM tier ────────────────────────────────
 CPU_BYTES="${CPU_BYTES:-$((16 * (1 << 30)))}"
-run_container "$LOG" "$IMAGE" -e "CPU_BYTES=${CPU_BYTES}"
+# vLLM >= 0.30 also backs the CPUOffloadingSpec tier with a /dev/shm mmap, so
+# size /dev/shm like the tiered branch (podman's 64M default fails at init).
+SHM_BYTES="${SHM_BYTES:-$((CPU_BYTES + 4 * (1 << 30)))}"
+run_container "$LOG" "$IMAGE" --shm-size "${SHM_BYTES}" -e "CPU_BYTES=${CPU_BYTES}"

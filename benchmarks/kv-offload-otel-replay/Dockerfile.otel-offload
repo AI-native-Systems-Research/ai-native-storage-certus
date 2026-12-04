@@ -62,6 +62,16 @@ ARG VLLM_FIX_TIERING=1
 # Re-declare VLLM_VERSION inside the build stage so the RUN below can read it (an
 # ARG declared before FROM is not visible after FROM).
 ARG VLLM_VERSION
+# kvload-HOL scheduler fix (vLLM 0.30 deadlock: finished async KV loads stuck behind a
+# queue head that cannot be admitted). Same block as Dockerfile.offload: apply.sh swaps in
+# the patched vllm/v1/core/sched/scheduler.py only on a stock 0.30.0 base (md5 checked),
+# no-op on other versions. Opt out: --build-arg VLLM_FIX_KVLOAD_HOL=0.
+# See benchmarks/kv-offload-replay/vllm-fix-kvload-hol/PROVENANCE.md.
+ARG VLLM_FIX_KVLOAD_HOL=1
+COPY benchmarks/kv-offload-replay/vllm-fix-kvload-hol/ /tmp/vllm-fix-kvload-hol/
+RUN VLLM_FIX_KVLOAD_HOL="${VLLM_FIX_KVLOAD_HOL}" sh /tmp/vllm-fix-kvload-hol/apply.sh "${VLLM_VERSION}" \
+    && rm -rf /tmp/vllm-fix-kvload-hol
+LABEL org.certus.vllm-fix-kvload-hol="${VLLM_FIX_KVLOAD_HOL}"
 # The vendored patch lives with the ShareGPT image; reuse it verbatim (context is
 # the repo root, so the path resolves).
 COPY benchmarks/kv-offload-replay/vllm-fix2/ /tmp/vllm-fix2/
@@ -102,6 +112,8 @@ WORKDIR /workspace
 COPY benchmarks/kv-offload-replay/run_otel_replay.py /workspace/bench/
 COPY benchmarks/kv-offload-replay/run_otel_async.py /workspace/bench/
 COPY benchmarks/kv-offload-replay/otel_corpus.py /workspace/bench/
+COPY benchmarks/kv-offload-replay/otel_edf.py /workspace/bench/
+COPY benchmarks/kv-offload-replay/weka_corpus.py /workspace/bench/
 COPY benchmarks/kv-offload-replay/run_multiturn_common.py /workspace/bench/
 COPY benchmarks/kv-offload-replay/run_multiturn_async.py /workspace/bench/
 COPY benchmarks/kv-offload-replay/tracing_connector.py /workspace/bench/

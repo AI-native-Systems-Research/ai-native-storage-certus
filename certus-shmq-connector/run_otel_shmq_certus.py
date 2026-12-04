@@ -126,8 +126,13 @@ if __name__ == "__main__":
     # timing gate; skip that work (and keep the plain return type) otherwise.
     t_load = time.time()
     arrivals = None
+    span_durations = None
     if ADMIT_ORDER == "random":
         convs, arrivals = load_otel_convs(args.dir, args.num, with_arrivals=True)
+    elif ADMIT_ORDER == "edf":
+        # EDF deadlines are sized from the recorded span (service) times.
+        convs, span_durations = load_otel_convs(args.dir, args.num,
+                                                with_span_durations=True)
     else:
         convs = load_otel_convs(args.dir, args.num)
     if not convs:
@@ -138,6 +143,8 @@ if __name__ == "__main__":
         convs = convs[DP_RANK::DP_SIZE]
         if arrivals is not None:
             arrivals = arrivals[DP_RANK::DP_SIZE]
+        if span_durations is not None:
+            span_durations = span_durations[DP_RANK::DP_SIZE]
         print(f"[run] DP shard rank={DP_RANK}/{DP_SIZE}: {len(convs)} of "
               f"{_global_total} conversations", file=sys.stderr)
     _turns = sorted(len(c) for c in convs)
@@ -230,6 +237,7 @@ if __name__ == "__main__":
         admit_order=ADMIT_ORDER,
         admit_seed=ADMIT_SEED,
         arrivals=arrivals,
+        span_durations=span_durations,
         summary_base={
             "workload": "otel-replay",
             "corpus": args.dir,
@@ -244,11 +252,14 @@ if __name__ == "__main__":
     total_generations = summary["total_generations"]
     rounds_done = summary["num_rounds"]
 
-    try:
-        with open(os.path.join(_here, "otel_shmq_results.json"), "w") as f:
-            json.dump(summary, f, indent=2)
-    except OSError as e:
-        print(f"[run] could not save results: {e}", file=sys.stderr)
+    # RESULTS_DIR (a host bind mount; see run-docker-common-otel.sh RESULTS_HOST)
+    # keeps a copy that survives the --rm container.
+    for out_dir in filter(None, (_here, os.environ.get("RESULTS_DIR"))):
+        try:
+            with open(os.path.join(out_dir, "otel_shmq_results.json"), "w") as f:
+                json.dump(summary, f, indent=2)
+        except OSError as e:
+            print(f"[run] could not save results to {out_dir}: {e}", file=sys.stderr)
 
     print(f"[run] DONE max_turns={rounds_done} generations={total_generations} "
           f"elapsed={elapsed:.1f}s "

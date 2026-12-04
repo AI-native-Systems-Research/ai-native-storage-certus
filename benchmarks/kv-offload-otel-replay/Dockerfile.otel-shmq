@@ -34,6 +34,19 @@ ARG VLLM_VERSION=0.23.0
 FROM docker.io/vllm/vllm-openai:v${VLLM_VERSION}
 ENTRYPOINT []
 
+# Re-declare VLLM_VERSION inside the build stage (an ARG before FROM is not visible after it).
+ARG VLLM_VERSION
+# kvload-HOL scheduler fix (vLLM 0.30 deadlock: finished async KV loads stuck behind a
+# queue head that cannot be admitted). Same block as Dockerfile.offload: apply.sh swaps in
+# the patched vllm/v1/core/sched/scheduler.py only on a stock 0.30.0 base (md5 checked),
+# no-op on other versions. Opt out: --build-arg VLLM_FIX_KVLOAD_HOL=0.
+# See benchmarks/kv-offload-replay/vllm-fix-kvload-hol/PROVENANCE.md.
+ARG VLLM_FIX_KVLOAD_HOL=1
+COPY benchmarks/kv-offload-replay/vllm-fix-kvload-hol/ /tmp/vllm-fix-kvload-hol/
+RUN VLLM_FIX_KVLOAD_HOL="${VLLM_FIX_KVLOAD_HOL}" sh /tmp/vllm-fix-kvload-hol/apply.sh "${VLLM_VERSION}" \
+    && rm -rf /tmp/vllm-fix-kvload-hol
+LABEL org.certus.vllm-fix-kvload-hol="${VLLM_FIX_KVLOAD_HOL}"
+
 # GPU is REQUIRED at run time: vLLM loads the model on the GPU and the connector
 # exports CUDA IPC handles from the KV cache. WHICH GPU is a run-time choice
 # (--gpus / --device nvidia.com/gpu=...). --ipc=host is ALSO required so (a) the
@@ -57,6 +70,8 @@ COPY benchmarks/kv-offload-replay/run_multiturn_common.py /workspace/benchmarks/
 COPY benchmarks/kv-offload-replay/run_multiturn_async.py /workspace/benchmarks/kv-offload-replay/
 COPY benchmarks/kv-offload-replay/run_otel_async.py /workspace/benchmarks/kv-offload-replay/
 COPY benchmarks/kv-offload-replay/otel_corpus.py /workspace/benchmarks/kv-offload-replay/
+COPY benchmarks/kv-offload-replay/otel_edf.py /workspace/benchmarks/kv-offload-replay/
+COPY benchmarks/kv-offload-replay/weka_corpus.py /workspace/benchmarks/kv-offload-replay/
 # TRACE_OFFLOAD=1 wraps the connector in the generic tracer; vLLM resolves
 # kv_connector_module_path="tracing_connector" via importlib in the scheduler AND
 # each worker subprocess, which do NOT inherit the driver's runtime sys.path

@@ -60,7 +60,8 @@ async def run_otel(engine, convs, base_sp, *, prompt_budget, context_cap,
                    n_tokens, time_scale=1.0, max_output_tokens=None,
                    sampler=None, sample_hz=1.0, progress_interval=0.0,
                    active_sessions=0, session_id_fn=None,
-                   admit_order="sequential", admit_rng=None, arrivals=None):
+                   admit_order="sequential", admit_rng=None, arrivals=None,
+                   max_gap_s=None, edf=None):
     """Replay the OTel corpus as one coroutine per conversation, honoring the
     recorded inter-turn delays.
 
@@ -100,6 +101,17 @@ async def run_otel(engine, convs, base_sp, *, prompt_budget, context_cap,
       real engine the RNG *draw sequence* is reproducible from the seed, but the
       exact admission sequence still depends on inference-latency-driven slot
       free times, so runs are not bit-identical.
+    * ``"edf"`` — earliest-deadline-first over **turns** (see :mod:`otel_edf`).
+      ``active_sessions`` is the number of request slots; a turn holds a slot
+      only while generating. Conversations are released by the seeded Poisson
+      schedule in ``edf["releases"]``; ``edf["deadlines"][i]`` orders the ready
+      queue. ``edf["duration_s"]`` (when set) ends the run: no new releases or
+      dispatches, waiting/sleeping conversations are cancelled, turns already
+      generating finish. Per-turn and per-conversation records are returned
+      under ``result["edf"]``.
+
+    ``max_gap_s`` (any mode) caps each recorded inter-turn gap before it is
+    scaled by ``time_scale``.
     """
     import asyncio
 
@@ -110,50 +122,93 @@ async def run_otel(engine, convs, base_sp, *, prompt_budget, context_cap,
     cur_turn = [-1] * n_convs
     conv_done = [False] * n_convs
     slept_total = [0.0]  # aggregate recorded delay actually applied (diagnostics)
+    # EDF-only state (admit_order == "edf"); None in the other modes.
+    gate = None          # otel_edf.EDFSlots
+    edf_keys = None      # conv index -> EDF priority key
+    edf_turns = []       # per-turn timing records
+    conv_state = ["new"] * n_convs   # new|sleep|wait|gen|done (EDF cancellation)
+    conv_finished = [None] * n_convs
+    stopping = [False]
 
     async def run_conv(i, conv):
         history = deque()  # (human, response) — vLLM's own outputs
+        blk_cache = {}     # weka block-replay: hash_id -> token block (this conv)
         if session_id_fn is not None:
             sp_base = base_sp.clone()
             sp_base.extra_args = {"kv_transfer_params": {"session_id": session_id_fn(i)}}
         else:
             sp_base = base_sp
         for k, (human, max_tok, delay) in enumerate(conv):
+            if stopping[0]:
+                break
+            if max_gap_s is not None:
+                delay = min(delay, max_gap_s)
             if k > 0 and delay > 0 and time_scale > 0:
+                conv_state[i] = "sleep"
                 await asyncio.sleep(delay * time_scale)
                 slept_total[0] += delay * time_scale
+            if stopping[0]:
+                break
 
-            # Sliding window on the reconstructed context.
-            prompt = _assemble(history, human)
-            while history and n_tokens(prompt) > budget:
-                history.popleft()
+            if hasattr(human, "token_ids"):
+                # weka block replay (weka_corpus.WekaPrompt): the prompt is the
+                # request's own blocks — prefix structure comes from the trace,
+                # not from accumulated history.
+                prompt = {"prompt_token_ids": human.token_ids(blk_cache)}
+                nt = human.n_in
+            else:
+                # Sliding window on the reconstructed context.
                 prompt = _assemble(history, human)
-            nt = n_tokens(prompt)
-            if not history and nt > budget:
-                break  # a single turn overflows the window — retire the conv
+                while history and n_tokens(prompt) > budget:
+                    history.popleft()
+                    prompt = _assemble(history, human)
+                nt = n_tokens(prompt)
+                if not history and nt > budget:
+                    break  # a single turn overflows the window — retire the conv
 
-            cur_turn[i] = k
             sp = sp_base.clone()
             sp.max_tokens = (min(max_tok, max_output_tokens)
                              if max_output_tokens else max_tok)
 
+            t_ready = time.perf_counter()
+            if gate is not None:
+                conv_state[i] = "wait"
+                if not await gate.acquire(edf_keys[i]):
+                    break  # pool closed: run is ending
+            conv_state[i] = "gen"
+            cur_turn[i] = k
             t0 = time.perf_counter()
             ttft = None
             final = None
-            async for out in engine.generate(prompt, sp, f"{i}:{k}"):
-                if ttft is None:
-                    ttft = time.perf_counter() - t0
-                final = out
-                if out.finished:
-                    break
+            try:
+                async for out in engine.generate(prompt, sp, f"{i}:{k}"):
+                    if ttft is None:
+                        ttft = time.perf_counter() - t0
+                    final = out
+                    if out.finished:
+                        break
+            finally:
+                if gate is not None:
+                    gate.release()
             latency = time.perf_counter() - t0
             if final and final.outputs:
                 response = final.outputs[0].text
                 gen_toks = len(final.outputs[0].token_ids)
             else:
                 response, gen_toks = "", 0
-            history.append((human, response))
+            if not hasattr(human, "token_ids"):
+                history.append((human, response))
             turn_records.append((i, k, nt, gen_toks, ttft, latency))
+            if gate is not None:
+                edf_turns.append({
+                    "c": i, "k": k,
+                    "ready": t_ready - t_start, "dispatch": t0 - t_start,
+                    "end": t0 + latency - t_start, "ttft": ttft,
+                    "prompt": nt, "gen": gen_toks,
+                })
+        else:
+            conv_finished[i] = time.perf_counter() - t_start
+        conv_state[i] = "done"
         conv_done[i] = True
 
     async def sample_loop():
@@ -198,10 +253,72 @@ async def run_otel(engine, convs, base_sp, *, prompt_budget, context_cap,
     try:
         if active_sessions < 0:
             raise ValueError(f"active_sessions must be >= 0, got {active_sessions}")
-        if admit_order not in ("sequential", "random"):
-            raise ValueError(f"admit_order must be 'sequential' or 'random', "
-                             f"got {admit_order!r}")
-        if active_sessions > 0 and admit_order == "random":
+        if admit_order not in ("sequential", "random", "edf"):
+            raise ValueError(f"admit_order must be 'sequential', 'random' or "
+                             f"'edf', got {admit_order!r}")
+        if admit_order == "edf":
+            import otel_edf
+            if active_sessions <= 0:
+                raise ValueError("ADMIT_ORDER=edf needs ACTIVE_SESSIONS > 0 "
+                                 "(the number of request slots)")
+            if edf is None:
+                raise ValueError("ADMIT_ORDER=edf needs the edf config")
+            releases = edf["releases"]          # [(t, conv index)], sorted
+            deadlines = edf["deadlines"]        # conv index -> deadline (s)
+            duration_s = edf.get("duration_s")
+            rel_at = {ci: t for t, ci in releases}
+            edf_keys = {ci: (deadlines[ci], t, ci) for t, ci in releases}
+            gate = otel_edf.EDFSlots(active_sessions)
+            conv_tasks = {}
+
+            async def release_loop():
+                for t, ci in releases:
+                    now = time.perf_counter() - t_start
+                    if t > now:
+                        await asyncio.sleep(t - now)
+                    if stopping[0]:
+                        return
+                    conv_tasks[ci] = asyncio.create_task(run_conv(ci, convs[ci]))
+
+            async def stop_at_deadline():
+                await asyncio.sleep(duration_s)
+                stopping[0] = True
+                gate.close()
+                rel_task.cancel()
+                # Turns mid-generation finish; everything sleeping or queued is
+                # cancelled now so the run ends within one turn of DURATION_S.
+                for ci, task in conv_tasks.items():
+                    if conv_state[ci] in ("sleep", "wait", "new"):
+                        task.cancel()
+
+            print(f"[run] otel EDF: {active_sessions} request slots, "
+                  f"{len(releases)} releases scheduled"
+                  + (f", run capped at {duration_s:g}s" if duration_s else ""),
+                  file=sys.stderr, flush=True)
+            rel_task = asyncio.create_task(release_loop())
+            stop_task = (asyncio.create_task(stop_at_deadline())
+                         if duration_s else None)
+            try:
+                await rel_task
+            except asyncio.CancelledError:
+                pass
+            # Every release that happened has a task by now.
+            await asyncio.gather(*conv_tasks.values(), return_exceptions=True)
+            if stop_task is not None and not stop_task.done():
+                stop_task.cancel()
+            run_end = time.perf_counter() - t_start
+            edf_out = {
+                "run_end_s": run_end,
+                "stopped_by_duration": stopping[0],
+                "turns": edf_turns,
+                "convs": [{
+                    "c": ci, "release": rel_at[ci], "deadline": deadlines[ci],
+                    "n_turns": len(convs[ci]),
+                    "turns_done": sum(1 for r in edf_turns if r["c"] == ci),
+                    "finished": conv_finished[ci],
+                } for ci in conv_tasks],
+            }
+        elif active_sessions > 0 and admit_order == "random":
             # Closed loop, random admission from the timing-gated ready set. A
             # slot that frees picks uniformly at random (seeded) among unstarted
             # conversations whose recorded arrival has elapsed; if none are ready
@@ -275,6 +392,7 @@ async def run_otel(engine, convs, base_sp, *, prompt_budget, context_cap,
 
     elapsed = time.perf_counter() - t_start
     return {
+        "edf": edf_out if admit_order == "edf" else None,
         "rounds_done": max((r[1] + 1 for r in turn_records), default=0),
         "total_generations": len(turn_records),
         "elapsed": elapsed,
@@ -292,7 +410,7 @@ def run_otel_driver(engine_kwargs, convs, base_sp, *, prompt_budget, context_cap
                     disk_rw_bytes=None, session_id_fn=None,
                     n_tokens_flavor="input_ids", active_sessions=0,
                     admit_order="sequential", admit_seed=None, arrivals=None,
-                    summary_base=None):
+                    summary_base=None, span_durations=None):
     """Run the timestamp-scheduled OTel replay end-to-end and return a summary.
 
     The OTel analogue of :func:`run_multiturn_async.run_async_driver`: builds a V1
@@ -303,8 +421,47 @@ def run_otel_driver(engine_kwargs, convs, base_sp, *, prompt_budget, context_cap
     ``[prom]`` deltas, and the whole-run counter movement into ``summary_base`` —
     identical shape and markers to the ShareGPT async path so
     ``tools/render_kvprofile.py`` plots both the same way.
+
+    EDF (``admit_order="edf"``) is configured from the environment, so the
+    backend drivers only need to pass ``span_durations`` (from
+    ``load_otel_convs(..., with_span_durations=True)``):
+
+    ``ARRIVAL_RATE_PER_MIN`` (Poisson release rate; ``0`` = all at t=0),
+    ``ARRIVAL_SEED`` (release order + times; default 0), ``EDF_SLACK``
+    (default 1.5), ``DURATION_S`` (run cap; unset = run to completion),
+    ``STEADY_STATE_START_S`` (start of the steady-state metric window, default
+    600). ``MAX_GAP_S`` caps recorded inter-turn gaps in every mode.
     """
     import asyncio
+
+    def _env_float(name, default=None):
+        v = os.environ.get(name, "").strip()
+        return float(v) if v else default
+
+    max_gap_s = _env_float("MAX_GAP_S")
+    edf_cfg = None
+    if admit_order == "edf":
+        import otel_edf
+        if span_durations is None or len(span_durations) != len(convs):
+            raise ValueError("ADMIT_ORDER=edf needs span_durations parallel to convs")
+        rate_per_min = _env_float("ARRIVAL_RATE_PER_MIN", 0.0)
+        arrival_seed = int(_env_float("ARRIVAL_SEED", 0))
+        slack = _env_float("EDF_SLACK", 1.5)
+        duration_s = _env_float("DURATION_S")
+        window_s = _env_float("STEADY_STATE_START_S", 600.0)
+        releases = otel_edf.make_release_schedule(
+            len(convs), rate_per_min / 60.0, arrival_seed, horizon_s=duration_s)
+        deadlines = {ci: otel_edf.conv_deadline(
+                         t, convs[ci], span_durations[ci], slack=slack,
+                         time_scale=time_scale, max_gap_s=max_gap_s)
+                     for t, ci in releases}
+        edf_cfg = {"releases": releases, "deadlines": deadlines,
+                   "duration_s": duration_s}
+        mns = engine_kwargs.get("max_num_seqs")
+        if mns is not None and active_sessions > mns:
+            print(f"[run] WARNING: EDF slots ({active_sessions}) > max_num_seqs "
+                  f"({mns}) — vLLM's FCFS queue will reorder dispatched turns",
+                  file=sys.stderr, flush=True)
 
     engine = common.build_engine(engine_kwargs, async_mode=True)
     common.start_prom_exporter()
@@ -323,7 +480,9 @@ def run_otel_driver(engine_kwargs, convs, base_sp, *, prompt_budget, context_cap
         admit_rng = _random.Random(admit_seed)
     if active_sessions and active_sessions > 0:
         _adm = (f"random admission (seed={admit_seed})" if admit_order == "random"
-                else "sequential admission")
+                else (f"EDF ({len(edf_cfg['releases'])} releases at "
+                      f"{rate_per_min:g}/min seed={arrival_seed}, slack={slack:g})")
+                if admit_order == "edf" else "sequential admission")
         print(f"[run] OTel replay — closed loop, {active_sessions} active "
               f"sessions; {len(convs)} conversations; {_adm}; {_sched}{_cadence}",
               file=sys.stderr, flush=True)
@@ -357,6 +516,8 @@ def run_otel_driver(engine_kwargs, convs, base_sp, *, prompt_budget, context_cap
             admit_order=admit_order,
             admit_rng=admit_rng,
             arrivals=arrivals,
+            max_gap_s=max_gap_s,
+            edf=edf_cfg,
         )
 
     result = asyncio.run(_amain())
@@ -435,10 +596,36 @@ def run_otel_driver(engine_kwargs, convs, base_sp, *, prompt_budget, context_cap
         "turn_latency_p90": _pct(lat, 0.90),
         "turn_latency_p99": _pct(lat, 0.99),
         "ttft_p50": _pct(ttfts, 0.50),
+        "max_gap_s": max_gap_s,
         "counter_movement": counter_movement,
         "samples": [
             {"t": t, "read_bytes": v["read_bytes"], "write_bytes": v["write_bytes"]}
             for t, v in result["samples"]
         ],
     })
+    if admit_order == "edf":
+        e = result["edf"]
+        metrics = otel_edf.summarize(e["turns"], e["convs"], e["run_end_s"],
+                                     window_start_s=window_s)
+        cm = metrics["conversations"]
+        ss = metrics["steady_state"]
+        print(f"[run] otel EDF: released={cm['released']} "
+              f"finished={cm['finished']} missed={cm['missed']} "
+              f"miss_rate={cm['miss_rate']} censored={cm['unfinished_censored']}  "
+              f"steady-state ttft_p50={ss['ttft_s']['p50']} "
+              f"ttft_p99={ss['ttft_s']['p99']} "
+              f"queue_wait_p99={ss['queue_wait_s']['p99']}",
+              file=sys.stderr, flush=True)
+        summary["edf"] = {
+            "config": {"slots": active_sessions,
+                       "arrival_rate_per_min": rate_per_min,
+                       "arrival_seed": arrival_seed, "slack": slack,
+                       "duration_s": duration_s, "max_gap_s": max_gap_s,
+                       "steady_state_start_s": window_s,
+                       "time_scale": time_scale},
+            "stopped_by_duration": e["stopped_by_duration"],
+            "metrics": metrics,
+            "turns": e["turns"],
+            "convs": e["convs"],
+        }
     return summary

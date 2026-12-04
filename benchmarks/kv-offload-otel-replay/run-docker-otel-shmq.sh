@@ -53,7 +53,7 @@ if [[ -n "${PROM_PORT:-}" ]]; then
   if [[ -n "${DRIVER_SRC:-}" ]]; then
     d="${DRIVER_SRC}/certus-shmq-connector/run_otel_shmq_certus.py"
     [[ -f "$d" ]] && PROM_ARGS+=(-v "${d}:/workspace/certus-shmq-connector/run_otel_shmq_certus.py:z")
-    for f in run_multiturn_common.py run_multiturn_async.py run_otel_async.py otel_corpus.py; do
+    for f in run_multiturn_common.py run_multiturn_async.py run_otel_async.py otel_corpus.py otel_edf.py weka_corpus.py; do
       s="${DRIVER_SRC}/benchmarks/kv-offload-replay/${f}"
       [[ -f "$s" ]] && PROM_ARGS+=(-v "${s}:/workspace/benchmarks/kv-offload-replay/${f}:z")
     done

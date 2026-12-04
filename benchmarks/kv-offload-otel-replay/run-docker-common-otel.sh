@@ -27,6 +27,9 @@ ACTIVE_SESSIONS="${ACTIVE_SESSIONS:-0}"      # 0 = open loop; N = closed loop
 # Closed-loop admission order (only used when ACTIVE_SESSIONS>0):
 #   sequential = ascending-index admit-on-finish (default, unchanged behavior)
 #   random     = uniform pick from the arrival-gated ready set, seeded by ADMIT_SEED
+#   edf        = earliest-deadline-first over turns; ACTIVE_SESSIONS = request
+#                slots. Tuned by ARRIVAL_RATE_PER_MIN, ARRIVAL_SEED, EDF_SLACK,
+#                DURATION_S, STEADY_STATE_START_S (see run_otel_async.run_otel_driver)
 ADMIT_ORDER="${ADMIT_ORDER:-sequential}"
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.90}"
 GPU="${GPU:-all}"
@@ -69,7 +72,9 @@ COMMON_RUN_ARGS=(
   -e "HF_HUB_OFFLINE=0"
   -v "${HF_CACHE}:/root/.cache/huggingface:z"
   # The corpus bind mount (read-only) + OTEL_DIR pointing at it.
-  -v "${OTEL_HOST}:${OTEL_MNT}:ro"
+  # OTEL_MOUNT_OPTS=ro,z relabels a corpus the container cannot read (e.g. an
+  # SELinux unlabeled_t dir); default ro leaves the host labels alone.
+  -v "${OTEL_HOST}:${OTEL_MNT}:${OTEL_MOUNT_OPTS:-ro}"
   -e "OTEL_DIR=${OTEL_MNT}"
 )
 if [[ -n "$NUM_CONVS" ]]; then
@@ -80,6 +85,18 @@ fi
 if [[ -n "${ADMIT_SEED:-}" ]]; then
   COMMON_RUN_ARGS+=(-e "ADMIT_SEED=${ADMIT_SEED}")
 fi
+# RESULTS_HOST=<host dir>: bind-mounted at /workspace/results so the driver's
+# results JSON survives the --rm container (the log is teed on the host anyway).
+if [[ -n "${RESULTS_HOST:-}" ]]; then
+  mkdir -p "$RESULTS_HOST"
+  COMMON_RUN_ARGS+=(-v "${RESULTS_HOST}:/workspace/results:z" -e "RESULTS_DIR=/workspace/results")
+fi
+# EDF scheduling + gap cap + run cap: forwarded only when set (driver defaults
+# otherwise). MAX_GAP_S applies in every admission mode.
+for v in MAX_GAP_S ARRIVAL_RATE_PER_MIN ARRIVAL_SEED EDF_SLACK DURATION_S \
+         STEADY_STATE_START_S; do
+  if [[ -n "${!v:-}" ]]; then COMMON_RUN_ARGS+=(-e "${v}=${!v}"); fi
+done
 
 # stamp — a HHMMSS suffix for default log names.
 stamp() { date +%H%M%S; }
