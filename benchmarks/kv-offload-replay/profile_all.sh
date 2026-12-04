@@ -663,7 +663,8 @@ for variant in variants:
         run_dir = os.path.join(sweep_dir, f"sweep-{raw_sz}")
         point = {"dram_gib": gib, "req_per_s": None, "tok_per_s": None,
                  "wall_s": None, "gens": None, "rounds": None,
-                 "ttft_p50_ms": None, "ttft_p95_ms": None}
+                 "ttft_p50_ms": None, "ttft_p95_ms": None, "ttft_p99_ms": None,
+                 "ttft_p97_ms": None, "ttft_max_ms": None}
 
         slug = variant.lower()
         rfile = os.path.join(run_dir, f"result-{slug}.json")
@@ -720,16 +721,25 @@ for variant in variants:
         # a handful of requests. Newer clients print one "[turn] … ttft_s= …"
         # line per turn; older ones only the "[run] async turn latency:" summary,
         # which has an exact ttft_p50 but no TTFT tail, so p95 is left blank.
-        ttfts, summ = [], None
+        ttfts, summ, turns = [], None, []
         for lf in sorted(os.listdir(run_dir)) if os.path.isdir(run_dir) else []:
             if not lf.endswith(".log"):
                 continue
             try:
                 for ln in open(os.path.join(run_dir, lf), errors="replace"):
                     if ln.startswith("[turn] "):
-                        m = re.search(r"\bttft_s=([0-9.eE+-]+)", ln)
-                        if m:
-                            ttfts.append(float(m.group(1)))
+                        kv = dict(re.findall(r"(\w+)=(\S+)", ln))
+                        try:
+                            tt = float(kv["ttft_s"])
+                        except (KeyError, ValueError):
+                            continue
+                        ttfts.append(tt)
+                        try:
+                            turns.append({"conv": int(kv["conv"]), "turn": int(kv["turn"]),
+                                          "ttft": tt, "latency": float(kv.get("latency_s", tt)),
+                                          "start": float(kv["start_s"]) if "start_s" in kv else None})
+                        except (KeyError, ValueError):
+                            pass
                     elif "[run] async turn latency:" in ln:
                         m = re.search(r"ttft_p50=([0-9.eE+-]+)", ln)
                         if m:
@@ -741,13 +751,33 @@ for variant in variants:
             def _pct(vals, p):
                 return vals[min(len(vals) - 1, int(p * len(vals)))]
             point["ttft_p50_ms"] = _pct(ttfts, 0.50) * 1000
-            point["ttft_p95_ms"] = ttfts[-1] * 1000          # max: with ~8 turns a p95 is just the max
+            # Same nearest-rank rule as the client's summary line.
+            point["ttft_p97_ms"] = _pct(ttfts, 0.97) * 1000
+            point["ttft_p99_ms"] = _pct(ttfts, 0.99) * 1000
+            point["ttft_max_ms"] = ttfts[-1] * 1000
             point["ttft_all_s"] = ttfts
             point["ttft_src"] = f"per-turn (n={len(ttfts)})"
         elif summ is not None:
             point["ttft_p50_ms"] = summ * 1000
             point["ttft_p95_ms"] = None
             point["ttft_src"] = "client summary (p50 only)"
+        # Turn start times for the TTFT-over-time chart. Older clients did not
+        # log start_s; turns within a conversation run back to back from t=0, so
+        # a turn starts when the previous one ended (sum of earlier latencies).
+        point["turns"] = []
+        point["turn_start_src"] = "logged"
+        by_conv = {}
+        for t in turns:
+            by_conv.setdefault(t["conv"], []).append(t)
+        for c, ts in by_conv.items():
+            ts.sort(key=lambda t: t["turn"])
+            clock = 0.0
+            for t in ts:
+                if t["start"] is None:
+                    t["start"] = clock
+                    point["turn_start_src"] = "reconstructed from turn latencies"
+                clock = t["start"] + t["latency"]
+            point["turns"].extend(ts)
 
         # Hit / miss by tier, as a share of vLLM prefix-cache lookups (tokens).
         # vLLM splits lookups into GPU HBM hits (prefix_cache_hits) and external
@@ -853,6 +883,60 @@ def line_chart(x_labels, series, x_title, y_title):
     lines.append('</svg>')
     return "\n".join(lines)
 
+def ttft_time_chart(turns):
+    # TTFT of every turn against when it was submitted, one series per
+    # conversation (= document for long-doc-qa). Linear y axis from 0.
+    pts = [t for t in turns if t["ttft"] and t["ttft"] > 0 and t["start"] is not None]
+    if not pts:
+        return '<p style="color:var(--muted)">No per-turn data for this run.</p>'
+    pw = W - PAD_L - PAD_R
+    ph = H - PAD_T - PAD_B
+    x_max = max(t["start"] for t in pts) * 1.03 or 1.0
+    y_max = max(t["ttft"] for t in pts) * 1.08
+    def sx(v): return PAD_L + v / x_max * pw
+    def sy(v): return PAD_T + ph - v / y_max * ph
+
+    out = [f'<svg viewBox="0 0 {W} {H}" xmlns="http://www.w3.org/2000/svg" '
+           f'style="width:100%;max-width:{W}px;font:12px system-ui">']
+    n_y = 5
+    for i in range(n_y + 1):
+        v = y_max * i / n_y
+        y = sy(v)
+        out.append(f'<line x1="{PAD_L}" y1="{y:.1f}" x2="{PAD_L+pw}" y2="{y:.1f}" '
+                   f'stroke="var(--grid)" stroke-width="1"/>')
+        out.append(f'<text x="{PAD_L-8}" y="{y:.1f}" text-anchor="end" dominant-baseline="middle" '
+                   f'fill="var(--muted)" font-size="11">{v:,.0f}</text>')
+    n_x = 5
+    for i in range(n_x + 1):
+        v = x_max * i / n_x
+        x = sx(v)
+        out.append(f'<text x="{x:.1f}" y="{H-6}" text-anchor="middle" fill="var(--muted)" '
+                   f'font-size="11">{v:,.0f}</text>')
+        out.append(f'<line x1="{x:.1f}" y1="{PAD_T}" x2="{x:.1f}" y2="{PAD_T+ph}" '
+                   f'stroke="var(--grid)" stroke-width="0.5" stroke-dasharray="3,3"/>')
+    out.append(f'<text x="{PAD_L + pw/2}" y="{H+2}" text-anchor="middle" fill="var(--muted)" '
+               f'font-size="12">turn submitted (s since run start)</text>')
+    out.append(f'<text x="14" y="{PAD_T + ph/2}" text-anchor="middle" fill="var(--muted)" '
+               f'font-size="12" transform="rotate(-90 14 {PAD_T + ph/2})">TTFT (s)</text>')
+    convs = sorted({t["conv"] for t in pts})
+    legend = []
+    for ci, c in enumerate(convs):
+        color = COLORS[ci % len(COLORS)]
+        ts = sorted((t for t in pts if t["conv"] == c), key=lambda t: t["start"])
+        d = " ".join(f"{'M' if j == 0 else 'L'}{sx(t['start']):.1f},{sy(t['ttft']):.1f}"
+                     for j, t in enumerate(ts))
+        out.append(f'<path d="{d}" fill="none" stroke="{color}" stroke-width="1.2" opacity="0.55"/>')
+        r = 3.0 if len(ts) <= 60 else 2.0
+        for t in ts:
+            cx, cy = sx(t["start"]), sy(t["ttft"])
+            out.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r}" fill="{color}" '
+                       f'stroke="var(--bg)" stroke-width="1"/>')
+            tip = f'doc {c}, question {t["turn"] + 1}: TTFT {t["ttft"]:.2f} s at {t["start"]:.0f} s'
+            out.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="8" fill="transparent" data-tip="{tip}"/>')
+        legend.append(f'<span class="key"><i style="background:{color}"></i>doc {c}</span>')
+    out.append('</svg>')
+    return "\n".join(out) + f'<div class="legend">{"".join(legend)}</div>'
+
 # ── Build report ──────────────────────────────────────────────────────────────
 x_labels = [str(s) for s in dram_sizes]
 
@@ -865,10 +949,15 @@ chart1 = line_chart(x_labels, series1, "DRAM tier (GiB)", "Requests / sec")
 series2 = []
 for vi, variant in enumerate(variants):
     p50s = [p["ttft_p50_ms"] for p in rows[variant]]
-    p95s = [p["ttft_p95_ms"] for p in rows[variant]]
+    p97s = [p["ttft_p97_ms"] for p in rows[variant]]
+    p99s = [p["ttft_p99_ms"] for p in rows[variant]]
+    maxs = [p["ttft_max_ms"] for p in rows[variant]]
     c = COLORS[vi % len(COLORS)]
-    series2.append((f"{variant} p50", c, [v / 1000 if v is not None else None for v in p50s], ""))
-    series2.append((f"{variant} max", c, [v / 1000 if v is not None else None for v in p95s], "6,3"))
+    def _s(vals): return [v / 1000 if v is not None else None for v in vals]
+    series2.append((f"{variant} p50", c, _s(p50s), ""))
+    series2.append((f"{variant} p97", c, _s(p97s), "8,3"))
+    series2.append((f"{variant} p99", c, _s(p99s), "2,3"))
+    series2.append((f"{variant} max", c, _s(maxs), "6,3,2,3"))
 chart2 = line_chart(x_labels, series2, "DRAM tier (GiB)", "TTFT (s)")
 
 def ttft_all_cell(p):
@@ -887,7 +976,9 @@ for variant in variants:
             f'<td>{fmt_num(p["req_per_s"])}</td>'
             f'<td>{fmt_num(p["tok_per_s"])}</td>'
             f'<td>{fmt_num(p["ttft_p50_ms"] / 1000 if p["ttft_p50_ms"] is not None else None)}</td>'
-            f'<td>{fmt_num(p["ttft_p95_ms"] / 1000 if p["ttft_p95_ms"] is not None else None)}</td>'
+            f'<td>{fmt_num(p["ttft_p97_ms"] / 1000 if p["ttft_p97_ms"] is not None else None)}</td>'
+            f'<td>{fmt_num(p["ttft_p99_ms"] / 1000 if p["ttft_p99_ms"] is not None else None)}</td>'
+            f'<td>{fmt_num(p["ttft_max_ms"] / 1000 if p["ttft_max_ms"] is not None else None)}</td>'
             f'<td>{ttft_all_cell(p)}</td>'
             f'<td>{fmt_num(p["wall_s"])}</td>'
             f'<td>{fmt_num(p["gens"])}</td></tr>')
@@ -934,6 +1025,16 @@ for variant in variants:
 tier_legend = "".join(f'<span class="key"><i style="background:{c}"></i>{l}</span>'
                       for _, l, c in TIER_KEYS)
 
+time_charts = []
+for variant in variants:
+    for p in rows[variant]:
+        note = ""
+        if p.get("turns") and p.get("turn_start_src") != "logged":
+            note = ('<p class="note">Turn start times reconstructed from turn latencies '
+                    '(this run did not log them).</p>')
+        time_charts.append(f'<h3>{variant} &middot; {p["dram_gib"]} GiB DRAM tier</h3>'
+                           f'{ttft_time_chart(p.get("turns") or [])}{note}')
+
 html = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -965,6 +1066,7 @@ h1 {{ font-size: 1.4rem; margin: 0 0 0.3rem; }}
 section {{ background: var(--surface); border: 1px solid var(--border);
            border-radius: 10px; padding: 1.2rem; margin-bottom: 1.2rem; }}
 section h2 {{ font-size: 1rem; margin: 0 0 0.8rem; }}
+section h3 {{ font-size: 0.9rem; font-weight: 600; margin: 1rem 0 0.3rem; color: var(--muted); }}
 table {{ width: 100%; border-collapse: collapse; font-size: 0.85rem;
          font-variant-numeric: tabular-nums; }}
 th {{ text-align: left; padding: 6px 8px; border-bottom: 2px solid var(--border);
@@ -1006,6 +1108,11 @@ td {{ padding: 6px 8px; border-bottom: 1px solid var(--border); }}
 </section>
 
 <section>
+<h2>TTFT over time, per document</h2>
+{"".join(time_charts)}
+</section>
+
+<section>
 <h2>Hit rate by tier</h2>
 <div class="scroll"><table>
 <tr><th>Variant</th><th>DRAM (GiB)</th><th>GPU HBM</th><th>Certus DRAM</th>
@@ -1022,7 +1129,7 @@ remote using certus-server's own per-tier counts. Miss means the prefix was reco
 <h2>Data</h2>
 <table>
 <tr><th>Variant</th><th>DRAM (GiB)</th><th>req/s</th><th>tok/s</th>
-    <th>TTFT p50 (s)</th><th>TTFT max (s)</th><th>TTFT, every turn (s, sorted)</th><th>Wall (s)</th><th>Gens</th></tr>
+    <th>TTFT p50 (s)</th><th>TTFT p97 (s)</th><th>TTFT p99 (s)</th><th>TTFT max (s)</th><th>TTFT, every turn (s, sorted)</th><th>Wall (s)</th><th>Gens</th></tr>
 {"".join(table_rows)}
 </table>
 </section>
