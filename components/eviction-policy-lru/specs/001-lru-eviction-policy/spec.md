@@ -63,7 +63,7 @@ so that the eviction policy is safe under concurrent workloads.
 - **FR-007**: System MUST provide `len(pool)` that returns the number of active entries in the pool.
 - **FR-008**: System MUST provide `clear_pool(pool)` that removes all entries from the pool, resetting it to empty.
 - **FR-009**: Methods returning `Result` (`track`, `touch`, `remove`) MUST return `EvictionPolicyError::InvalidPool` when given a non-existent pool. Methods returning `Option` or scalar (`identify_next_to_evict`, `get_eviction_candidates`, `len`, `clear_pool`) MUST gracefully degrade: returning `None`, empty collection, `0`, or no-op respectively.
-- **FR-010**: `touch` and `remove` on an already-removed handle MUST be idempotent (no panic, no effect). These return `Ok(())` silently rather than `Err(InvalidHandle)` — the `InvalidHandle` error variant is defined in the interface but is currently unused (reserved for future stricter validation).
+- **FR-010**: `touch` and `remove` on an already-removed handle MUST be idempotent (no panic, no effect). These return `Ok(())` silently rather than `Err(InvalidHandle)` — the `InvalidHandle` error variant is defined in the interface but is currently unused (reserved for future stricter validation). This includes a handle issued before `clear_pool`, and `batch_touch` over such handles: `clear_pool` discards the pool's node slots, so the handle names a slot past the end, and the list checks the index's range before its `active` flag (`src/lru_list.rs` `move_to_back`, `remove`). *(Spec-sync 2026-11-30: the clear_pool case was violated, since an out-of-range index panicked; the code is fixed to meet this requirement, and the clause names the case.)*
 - **FR-012**: The component MUST provide a `batch_touch(handles: &[EvictionHandle])` method that marks multiple entries as most-recently-used in a single lock acquisition, amortizing lock overhead for the hot-path batch lookup use case.
 - **FR-011**: Removed node slots MUST be recycled via a free list to avoid unbounded memory growth for long-lived pools with high churn.
 
@@ -104,4 +104,4 @@ so that the eviction policy is safe under concurrent workloads.
 - The internal data structure is a `Vec<Node>`-based doubly-linked list indexed by `u32`, avoiding pointer indirection and allocation per entry.
 - Each pool is protected by its own `Mutex`, wrapped in a `Vec` behind a top-level `RwLock` (read-locked for all operations except `create_pool`).
 - Free-list recycling reuses removed node slots so the `Vec` does not grow monotonically for long-lived pools with high churn.
-- The `active` flag on each node enables idempotent remove/move operations on stale handles.
+- The `active` flag on each node, checked after a range check on the index (a `clear_pool` empties the node `Vec`), enables idempotent remove/move operations on stale handles.
