@@ -73,6 +73,8 @@ import contextlib
 import csv
 import ctypes
 import hashlib
+import json
+import math
 import os
 import random
 import statistics
@@ -88,7 +90,7 @@ sys.path.insert(0, os.path.join(_repo, "apps", "python"))
 
 import torch
 
-assert torch.cuda.is_available(), "CUDA GPU required"
+# CUDA is checked in main(): the unit tests import this module without a GPU.
 
 
 # ── vLLM compatibility shim ─────────────────────────────────────────────────
@@ -178,6 +180,9 @@ if not _has_vllm():
     _patch_compat_for_bench()
 
 
+sys.path.insert(0, _here)
+import serving_sched  # noqa: E402
+import serving_trace  # noqa: E402
 from certus_shmq_connector.ring import Ring  # noqa: E402
 from certus_shmq_connector.manager import ShmqCertusOffloadingManager  # noqa: E402
 from certus_shmq_connector import handler as _handler_mod  # noqa: E402
@@ -326,6 +331,9 @@ class BenchResult:
     # Work the backend skipped or did not do; the comparison report flags rows
     # where these are nonzero: store_drops, load_misses, disk_read_bytes.
     counts: dict = field(default_factory=dict)
+    # Whether --output carries ``counts`` (serving rows): other rows keep their
+    # existing structured output unchanged.
+    export_counts: bool = False
 
     @property
     def throughput_gbs(self) -> float:
@@ -436,6 +444,7 @@ def _results_to_structured(results: list, extra: dict) -> dict:
             "throughput_gbs": round(r.throughput_gbs, 4),
             "iops": round(r.iops, 1),
             "phases": phases,
+            **({"counts": dict(r.counts)} if r.counts and r.export_counts else {}),
         })
     return {"params": extra, "results": benchmarks}
 
@@ -449,7 +458,9 @@ def write_output(path: str, data: dict):
         elif ext == ".csv":
             rows = []
             for r in data.get("results", []):
-                row = {k: v for k, v in r.items() if k != "phases"}
+                row = {k: v for k, v in r.items() if k not in ("phases", "counts")}
+                for cname, cval in (r.get("counts") or {}).items():
+                    row[f"count_{cname}"] = cval
                 for pname, pvals in r.get("phases", {}).items():
                     for stat, val in pvals.items():
                         row[f"{pname}_{stat}"] = val
@@ -509,6 +520,32 @@ def split_requests(keys: list[bytes], requests: int) -> list[list[bytes]]:
     return [keys[r * per:(r + 1) * per] for r in range(requests)]
 
 
+def _lookup_and_touch(manager, lookup_keys, touch_keys, phases, *, touch_first: bool,
+                      prefix_stop: bool = True) -> list[bytes]:
+    """One request's lookup as vLLM 0.30's offloading connector makes it
+    (get_num_new_matched_tokens): look up ``lookup_keys`` in order, stopping at the first
+    miss when ``prefix_stop`` (a request's prefix), and touch ``touch_keys`` (all of the
+    request's keys) after the lookups, or before them with ``touch_first`` (vLLM <= 0.20).
+    Returns the hits. Phases "touch" and "lookup". Shared by the in-flight passes,
+    --mode scheduler-step and --mode serving."""
+    if touch_first:
+        t0 = time.perf_counter(); manager.touch(touch_keys)
+        phases["touch"].record(time.perf_counter() - t0)
+    t0 = time.perf_counter()
+    hits = []
+    for k in lookup_keys:
+        if not manager.lookup(k):
+            if prefix_stop:
+                break
+            continue
+        hits.append(k)
+    phases["lookup"].record(time.perf_counter() - t0)
+    if not touch_first:
+        t0 = time.perf_counter(); manager.touch(touch_keys)
+        phases["touch"].record(time.perf_counter() - t0)
+    return hits
+
+
 def _start_load_job(manager, worker, unit, gpu_base, job_id, phases, *,
                     touch_first: bool, prefix_stop: bool) -> list[bytes]:
     """One load job as vLLM's scheduler and worker start it: lookup the unit's keys
@@ -517,35 +554,24 @@ def _start_load_job(manager, worker, unit, gpu_base, job_id, phases, *,
     (prepare_load) and submit them to GPU blocks ``gpu_base..``. Returns the hits;
     nothing is pinned or submitted when there are none. Phases "touch", "lookup",
     "prepare_load" and "submit_load" are recorded. Used by _StepLoop.start_load."""
-    if touch_first:
-        t0 = time.perf_counter(); manager.touch(unit)
-        phases["touch"].record(time.perf_counter() - t0)
-    t0 = time.perf_counter()
-    hits = []
-    for k in unit:
-        if not manager.lookup(k):
-            if prefix_stop:
-                break
-            continue
-        hits.append(k)
-    phases["lookup"].record(time.perf_counter() - t0)
-    if not touch_first:
-        t0 = time.perf_counter(); manager.touch(unit)
-        phases["touch"].record(time.perf_counter() - t0)
+    hits = _lookup_and_touch(manager, unit, unit, phases, touch_first=touch_first,
+                             prefix_stop=prefix_stop)
     if hits:
         _submit_load_job(manager, worker, hits, gpu_base, job_id, phases)
     return hits
 
 
-def _submit_load_job(manager, worker, hits, gpu_base, job_id, phases) -> None:
-    """Pin ``hits`` (prepare_load) and submit them to GPU blocks ``gpu_base..``; phases
-    "prepare_load" and "submit_load"."""
+def _submit_load_job(manager, worker, hits, gpu_base, job_id, phases, gpu_block_ids=None) -> None:
+    """Pin ``hits`` (prepare_load) and submit them to GPU blocks ``gpu_base..`` (or to
+    ``gpu_block_ids``, one per hit); phases "prepare_load" and "submit_load"."""
     t0 = time.perf_counter()
     spec = manager.prepare_load(hits)
     phases["prepare_load"].record(time.perf_counter() - t0)
+    if gpu_block_ids is None:
+        gpu_block_ids = list(range(gpu_base, gpu_base + len(hits)))
     t0 = time.perf_counter()
     try:
-        worker.submit_load(job_id, spec, _FakeGPUSpec(list(range(gpu_base, gpu_base + len(hits)))))
+        worker.submit_load(job_id, spec, _FakeGPUSpec(list(gpu_block_ids)))
     except BaseException:
         manager.complete_load(hits)   # not submitted: unpin before the error propagates
         raise
@@ -779,7 +805,7 @@ class _StepLoop:
         self.load_stats = _InflightStats("load_")
         self.store_stats = _InflightStats("store_")
         self.pending: dict[int, tuple] = {}   # job_id -> (kind, keys, slot, t_submit, tag)
-        self.deferred: list[tuple] = []       # prepared stores: (keys, spec, slot, tag)
+        self.deferred: list[tuple] = []       # prepared stores: (keys, spec, slot, tag, src)
         self.n_load = 0
         self.n_store = 0                      # submitted + deferred stores
         self.job_id = 3_000_000
@@ -814,64 +840,93 @@ class _StepLoop:
         self.n_load += 1
         return True
 
-    def start_load_hits(self, hits, tag=None) -> None:
+    def start_load_hits(self, hits, tag=None, gpu_block_ids=None) -> None:
         """Start one load job for ``hits``, keys the caller has already looked up and
-        touched (scheduler-step does its own prefix scan per request)."""
-        if len(hits) > self.load_job_blocks:
+        touched (_lookup_and_touch). Into the next free load slot, or, with
+        ``gpu_block_ids`` (one per hit: --mode serving's own GPU block pool), into those
+        blocks without a slot."""
+        if gpu_block_ids is None and len(hits) > self.load_job_blocks:
             raise RuntimeError(f"load job of {len(hits)} blocks exceeds its GPU slot "
                                f"({self.load_job_blocks})")
-        slot = self.free_load[0]
+        if gpu_block_ids is not None and len(gpu_block_ids) != len(hits):
+            raise ValueError(f"{len(hits)} hits but {len(gpu_block_ids)} GPU blocks")
+        slot = self.free_load[0] if gpu_block_ids is None else None
         self.job_id += 1
-        _submit_load_job(self.manager, self.worker, hits, slot * self.load_job_blocks,
-                         self.job_id, self.phases)
+        _submit_load_job(self.manager, self.worker, hits,
+                         0 if slot is None else slot * self.load_job_blocks,
+                         self.job_id, self.phases, gpu_block_ids)
         self.sample(time.perf_counter())
-        self.free_load.pop(0)
+        if slot is not None:
+            self.free_load.pop(0)
         self.pending[self.job_id] = ("load", list(hits), slot, time.perf_counter(), tag)
         self.n_load += 1
 
-    def prepare_store(self, unit, tag=None) -> bool:
+    def prepare_store(self, unit, tag=None, gpu_block_ids=None, touch_keys=None) -> bool:
         """Prepare one store job for ``unit``; it is submitted by the next tick's
-        submit_deferred(). False when nothing was reserved."""
+        submit_deferred(). From the next free store slot, or, with ``gpu_block_ids`` (one
+        per key of ``unit``: --mode serving's GPU block pool), from the blocks of the keys
+        the manager reserved, without a slot. Touches ``unit``, or ``touch_keys`` (vLLM
+        touches all of the request's keys). False when nothing was reserved, None (also
+        false) when the manager could not allocate (prepare_store returned None)."""
         m, ph = self.manager, self.phases
         t0 = time.perf_counter()
         out = m.prepare_store(unit)
         ph["prepare_store"].record(time.perf_counter() - t0)
-        stored = list(out.keys_to_store) if out is not None else []
+        if out is None:
+            self.store_stats.misses += len(unit)
+            return None
+        stored = list(out.keys_to_store)
         self.store_stats.misses += len(unit) - len(stored)
         if not stored:
             return False
+        src = None
+        if gpu_block_ids is not None:
+            where = {bytes(k): b for k, b in zip(unit, gpu_block_ids)}
+            src = [where[bytes(k)] for k in stored]
         t0 = time.perf_counter()
         try:
-            m.touch(unit)
+            m.touch(unit if touch_keys is None else touch_keys)
         except BaseException:
             m.complete_store(stored, success=False)   # reserved, never submitted
             raise
         ph["store_touch" if "store_touch" in ph else "touch"].record(time.perf_counter() - t0)
         self.sample(time.perf_counter())
-        slot = self.free_store.pop(0)
-        self.deferred.append((stored, out.store_spec, slot, tag))
+        slot = self.free_store.pop(0) if src is None else None
+        self.deferred.append((stored, out.store_spec, slot, tag, src))
         self.n_store += 1
         return True
 
-    def submit_deferred(self) -> None:
+    def submit_deferred(self, only=None) -> None:
+        """Submit the stores prepared last tick (in order), or only those tagged in
+        ``only`` (a flush: vLLM submits the flushed jobs early, the rest after the step)."""
+        if only is not None:
+            keep = [d for d in self.deferred if d[3] not in only]
+            self.deferred = [d for d in self.deferred if d[3] in only]
+            try:
+                self.submit_deferred()
+            finally:
+                self.deferred = keep + self.deferred
+            return
         while self.deferred:
-            stored, spec, slot, tag = self.deferred[0]
-            base = self.store_base + slot * self.store_job_blocks
+            stored, spec, slot, tag, src = self.deferred[0]
             self.job_id += 1
-            if self.verifier is not None:
-                self.verifier.write(stored, base)
+            if src is None:
+                base = self.store_base + slot * self.store_job_blocks
+                src = list(range(base, base + len(stored)))
+                if self.verifier is not None:
+                    self.verifier.write(stored, base)
             t0 = time.perf_counter()
-            self.worker.submit_store(self.job_id, _FakeGPUSpec(list(range(base, base + len(stored)))),
-                                     spec)
+            self.worker.submit_store(self.job_id, _FakeGPUSpec(list(src)), spec)
             self.phases["submit_store"].record(time.perf_counter() - t0)
             self.deferred.pop(0)
             self.pending[self.job_id] = ("store", stored, slot, time.perf_counter(), tag)
 
     # ── reaping ──
 
-    def reap(self) -> list[tuple]:
+    def reap(self, with_transfer: bool = False) -> list[tuple]:
         """One get_finished() call (its duration is phase "reap_call"); completes each
-        finished job. Returns (kind, keys, tag) per finished job."""
+        finished job. Returns (kind, keys, tag) per finished job, (kind, keys, tag,
+        transfer_time or None) ``with_transfer``."""
         t0 = time.perf_counter()
         finished = self.worker.get_finished()
         self.phases["reap_call"].record(time.perf_counter() - t0)
@@ -887,7 +942,8 @@ class _StepLoop:
             if getattr(res, "transfer_time", None) is not None:
                 stats.transfer.record(res.transfer_time)
             try:
-                if res.success and kind == "load" and self.verifier is not None:
+                if (res.success and kind == "load" and self.verifier is not None
+                        and slot is not None):
                     self.verifier.check(keys, slot * self.load_job_blocks)   # before unpin
             except BaseException as e:  # noqa: BLE001 - re-raised after the batch
                 error = error or e
@@ -897,20 +953,23 @@ class _StepLoop:
                 error = error or e
                 self.uncompleted.append((kind, keys, bool(res.success)))   # _abort retries
             if kind == "load":
-                self.free_load.append(slot)
+                if slot is not None:
+                    self.free_load.append(slot)
                 self.n_load -= 1
             else:
-                self.free_store.append(slot)
+                if slot is not None:
+                    self.free_store.append(slot)
                 self.n_store -= 1
             if res.success:
                 stats.blocks += len(keys)
                 stats.jobs += 1
-                done.append((kind, keys, tag))
+                done.append((kind, keys, tag, getattr(res, "transfer_time", None))
+                            if with_transfer else (kind, keys, tag))
             else:
                 failed.append(res.job_id)
         if error is not None:
             raise error
-        if self.drain_events and any(k == "store" for k, _, _ in done):
+        if self.drain_events and any(d[0] == "store" for d in done):
             t0 = time.perf_counter()
             for ev in self.manager.take_events():
                 self.events += len(getattr(ev, "keys", ()) or ())
@@ -932,7 +991,7 @@ class _StepLoop:
         """Abort prepared stores and drain every outstanding job, completing each, so
         no key stays pinned or reserved. Gives up on jobs the worker never reports
         after 120 s (the run is failing anyway)."""
-        for stored, _spec, _slot, _tag in self.deferred:
+        for stored, _spec, _slot, _tag, _src in self.deferred:
             try:
                 self.manager.complete_store(stored, success=False)
             except Exception:  # noqa: BLE001 - best effort while failing
@@ -1563,6 +1622,8 @@ def bench_contention(manager, worker, ring, keys, block_bytes, min_duration, *, 
     gen = 0
     base_seed = 50_000_000 + args.seed * 100_000
     t_start = time.perf_counter()
+    store_iv = getattr(args, 'store_interval_ms', 0.0) / 1000.0
+    next_store = t_start
     loop.sample(t_start)
     try:
         with loop.cleanup():
@@ -1577,7 +1638,14 @@ def bench_contention(manager, worker, ring, keys, block_bytes, min_duration, *, 
                     sched.fill(loop)
                     # One reservation attempt per free slot per tick; a refused one
                     # (tier full) is counted as dropped and tried again next tick.
-                    for _ in range(len(loop.free_store)):
+                    # Local, uncommitted: --store-interval-ms paces store jobs (one per
+                    # interval, the trace's per-session append rate x sessions).
+                    n_free = len(loop.free_store)
+                    if store_iv > 0:
+                        n_free = min(n_free, 1) if t_tick >= next_store else 0
+                        if n_free:
+                            next_store = t_tick + store_iv   # a minimum spacing
+                    for _ in range(n_free):
                         gen += 1
                         fresh = make_content_keys(args.store_job_blocks, seed=base_seed + gen)
                         stored_all.extend(fresh)
@@ -1642,6 +1710,386 @@ def bench_contention(manager, worker, ring, keys, block_bytes, min_duration, *, 
     if verifier is not None:
         verifier.report("contention loads (alone and under the store)")
     return [store_r, load_r]
+
+
+# ── serving: a model of vLLM 0.30's scheduler on the real connector ───────
+
+class NearestRankTiming(PhaseTiming):
+    """PhaseTiming whose p50/p99 are nearest rank, as the serving counts are (the other
+    modes keep PhaseTiming's median and rank-index p99)."""
+
+    @property
+    def p50_us(self) -> float:
+        return _pct(self.samples, 0.5) * 1e6
+
+    @property
+    def p99_us(self) -> float:
+        return _pct(self.samples, 0.99) * 1e6
+
+
+def _pct(samples: list[float], q: float) -> float:
+    """The q-quantile (0..1) of ``samples`` by the nearest-rank method (the smallest
+    value with at least q of the samples at or below it: p90 of 10 values is the 9th,
+    p99 of 100 the 99th), 0.0 when empty."""
+    if not samples:
+        return 0.0
+    s = sorted(samples)
+    return s[min(max(math.ceil(q * len(s)) - 1, 0), len(s) - 1)]
+
+
+# Qwen2.5-7B-1M fp16 under vLLM 0.30 (the CC-weka run serving_calibrate.py fits): 28 layers x
+# 4 KV heads x head dim 128 x K,V x 2 bytes = 57,344 bytes per token; one 64-token offload
+# block is 3,670,016 bytes in 28 per-layer pieces.
+SERVING_DEFAULTS = {"block_bytes": 57344 * 64, "pieces_per_block": 28}
+# The step model fitted to that run (serving_calibrate.py fit, all 10 arms pooled, 786 samples:
+# per-request prefill time |relative error| p50 2 %, p90 8 %; see README).
+SERVING_STEP_FIXED_MS = 83.08
+SERVING_STEP_US_PER_TOKEN = 57.625
+SERVING_STEP_NS_PER_TOKEN_CTX = 2.7345
+# The API server's time before the engine core sees a request (tokenizing and templating a
+# ~85k-token prompt, the hand-off to the engine core). The real run's arrival-to-queue time
+# (vLLM e2e - queue - prefill) is 1.00 s per request at 4 streams; part of it is waiting for
+# the running step to end, which the model adds itself: 440 ms reproduces the 1.00 s (offline
+# dry run of the 4-stream replay; 1.12 / 1.14 s at 8 / 16 streams against the real 1.22 / 1.17).
+SERVING_PRE_ENGINE_MS = 440.0
+# vLLM's engine core sleeps 1 ms after a step that ran no forward pass while requests wait
+# (v1/engine/core.py _process_engine_step): the poll rate of loads with nothing to compute.
+VLLM_IDLE_SLEEP_S = 0.001
+
+
+def _aiperf_replay(args) -> bool:
+    """The aiperf replay applies to the closed loop over a nested trace."""
+    if args.replay != "aiperf" or args.arrival_rate > 0 or args.trace_times:
+        return False
+    fmt = args.trace_format
+    if fmt == "auto":
+        with open(args.trace) as f:
+            fmt = "nested" if "requests" in json.loads(f.readline()) else "flat"
+    return fmt == "nested"
+
+
+def serving_label(args) -> str:
+    if args.arrival_rate > 0:
+        s = f"open {args.arrival_rate:g}/s"
+    elif args.trace_times:
+        s = f"trace times x{args.trace_speed:g}"
+    elif args.replay == "aiperf":
+        s = f"aiperf replay {args.streams} in flight"
+    else:
+        s = f"streams {args.streams}"
+        if args.gap != "none":
+            s += f" gap {args.gap}" + (f"<={args.gap_cap_s:g}s" if args.gap_cap_s > 0 else "")
+    s += f" out {args.output_tokens} kv {args.gpu_kv_tokens} batch {args.max_num_batched_tokens}"
+    if args.stock_scheduler:
+        s += " stock"
+    if args.gpu_kv_alias_blocks:
+        s += f" alias {args.gpu_kv_alias_blocks}"
+    if args.pieces_per_block > 1:
+        s += f" pieces={args.pieces_per_block}"
+    return s
+
+
+class _ServingConnector(serving_sched.Connector):
+    """serving_sched's connector calls on the real connector, through the shared step loop:
+    lookups and touches (_lookup_and_touch), one load job per request into its GPU blocks
+    (start_load_hits), one store job per request and step from its GPU blocks
+    (prepare_store, then touch of all its keys; submitted by the next submit_deferred), one
+    get_finished() per step (reap). With ``alias`` > 0 GPU block b is physical block
+    b mod alias (the pool does not fit the GPU)."""
+
+    def __init__(self, loop, manager, phases, *, touch_first: bool, alias: int = 0):
+        self.loop, self.manager, self.phases = loop, manager, phases
+        self.touch_first = touch_first
+        self.alias = alias
+        self.store_keys: set = set()          # every key offered for store (cleanup)
+        self.reaped: list = []                # (t, kind, blocks)
+
+    def _phys(self, blocks):
+        return [b % self.alias for b in blocks] if self.alias else list(blocks)
+
+    def lookup(self, lookup_keys, touch_keys):
+        return _lookup_and_touch(self.manager, lookup_keys, touch_keys, self.phases,
+                                 touch_first=self.touch_first)
+
+    def start_load(self, req, hits, gpu_blocks):
+        self.loop.start_load_hits(hits, tag=req, gpu_block_ids=self._phys(gpu_blocks))
+
+    def prepare_store(self, job, keys, gpu_blocks):
+        self.store_keys.update(keys)
+        req = job.req
+        ok = self.loop.prepare_store(keys, tag=job, gpu_block_ids=self._phys(gpu_blocks),
+                                     touch_keys=req.keys[:req.num_tokens // serving_sched.BLOCK_TOKENS])
+        if not ok:
+            return ok                     # None: allocation failed; False: nothing to store
+        where = {bytes(k): b for k, b in zip(keys, gpu_blocks)}
+        return [where[bytes(k)] for k in self.loop.deferred[-1][0]]   # the accepted keys' blocks
+
+    def flush(self, jobs):
+        """Submit the deferred stores and wait for ``jobs`` (vLLM's worker.wait), reaping
+        whatever else finishes meanwhile. Gives up after 120 s (the run is failing)."""
+        want = set(jobs)
+        self.loop.submit_deferred(only=want)
+        out = []
+        deadline = time.monotonic() + 120.0
+        while want & {v[4] for v in self.loop.pending.values()}:
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"flush: {len(want)} store job(s) never finished")
+            got = self.reap()
+            out += got
+            if not got:
+                _poll_wait()
+        return out
+
+    def submit_deferred(self):
+        self.loop.submit_deferred()
+
+    def reap(self):
+        out = self.loop.reap(with_transfer=True)
+        now = time.perf_counter()
+        for kind, keys, _tag, _t in out:
+            self.reaped.append((now, kind, len(keys)))
+        return out
+
+    def outstanding(self) -> bool:
+        return bool(self.loop.pending or self.loop.deferred)
+
+
+def _serving_workload(args, convs, factory, t0: float, t_end: float):
+    if isinstance(convs, tuple):          # (aiperf sessions,)
+        return serving_trace.AiperfReplay(convs[0], factory, args.streams)
+    if args.arrival_rate > 0:
+        return serving_trace.OpenLoop(convs, factory, args.arrival_rate, seed=args.seed,
+                                      sessions=args.streams, t_end=t_end)
+    if args.trace_times:
+        return serving_trace.TraceTimes(convs, factory, speed=args.trace_speed,
+                                        t_end_rel=t_end - t0)
+    return serving_trace.ClosedLoop(convs, factory, args.streams, gap=args.gap,
+                                    gap_cap_s=args.gap_cap_s, wrap=True)
+
+
+def _overlap(t, dt, lo, hi) -> float:
+    return max(0.0, min(t + dt, hi) - max(t, lo))
+
+
+def serving_stats(reqs, steps, reaped, *, t_measure: float, t_end: float,
+                  block_bytes: int, t_cancel: float | None = None) -> tuple[dict, dict]:
+    """The serving counts and per-request phases (seconds) of a run. ``steps``: every engine
+    step's (t_start, wall, modelled GPU time, tokens computed, KV usage during it, GPU start);
+    ``reaped``: (t, kind, blocks) per finished job. Two cohorts, each the standard one for
+    what it measures:
+      - rates (requests/s: requests completed in the window, as aiperf's request throughput;
+        load and store GB/s: jobs reaped in it; GPU KV usage and GPU busy: time-weighted over
+        it, steps clipped at its edges; step counts: steps that started in it);
+      - latencies and token shares (TTFT, queue, load, prefill, hit %): requests that
+        arrived in the window, followed to completion (the drain), so a slow tail is not
+        cut off. A request not completed by ``t_cancel`` (aiperf's grace deadline) is not
+        measured: aiperf records nothing for a request it cancels."""
+    window = t_end - t_measure
+    cohort = [r for r in reqs if t_measure <= r.t_arrival < t_end and r.t_first is not None
+              and r.t_done is not None and (t_cancel is None or r.t_done <= t_cancel)]
+    done_in = [r for r in reqs if r.t_done is not None and t_measure <= r.t_done <= t_end]
+    ph = {n: [] for n in ("ttft", "pre_engine", "queue", "load", "load_reap_lag",
+                          "promote_wait", "prefill", "e2e")}
+    for r in cohort:
+        ph["ttft"].append(r.t_first - r.t_arrival)
+        ph["pre_engine"].append(r.t_queued - r.t_arrival)
+        ph["queue"].append(r.t_scheduled - r.t_queued)
+        ph["prefill"].append(r.t_first - r.t_scheduled)
+        if r.t_done is not None:
+            ph["e2e"].append(r.t_done - r.t_arrival)
+        if r.t_load_submit is not None and r.t_load_reaped is not None:
+            ph["load"].append(r.t_load_reaped - r.t_load_submit)
+            ph["promote_wait"].append(r.t_scheduled - r.t_load_reaped)
+            if r.load_transfer_s is not None:
+                ph["load_reap_lag"].append(
+                    max(0.0, r.t_load_reaped - r.t_load_submit - r.load_transfer_s))
+    prompt = sum(r.num_prompt for r in cohort) or 1
+    ext = sum(r.ext_hit_tokens for r in cohort)
+    local = sum(r.local_hit_tokens for r in cohort)
+    win_steps = [s for s in steps if t_measure <= s[0] < t_end]
+    busy = [s for s in win_steps if s[3] > 0]
+    loaded = sum(n for t, k, n in reaped if k == "load" and t_measure <= t <= t_end)
+    stored = sum(n for t, k, n in reaped if k == "store" and t_measure <= t <= t_end)
+    area = covered = gpu_area = 0.0
+    order = sorted(steps)
+    for i, (t, dt, gpu, _n, u, *rest) in enumerate(order):
+        # KV usage holds from this step's start to the next one's (idle waits included)
+        held = (order[i + 1][0] - t) if i + 1 < len(order) else dt
+        ov = _overlap(t, held, t_measure, t_end)
+        if ov > 0:
+            area += u * ov
+            covered += ov
+        if gpu > 0:                     # the step's GPU time, from where it began
+            gpu_area += _overlap(rest[0] if rest else t + dt - gpu, gpu, t_measure, t_end)
+    mean = (lambda xs: statistics.mean(xs) if xs else 0.0)
+    ttft = ph["ttft"]
+    counts = {
+        "requests_per_s": round(len(done_in) / window, 4) if window > 0 else 0.0,
+        "requests": len(done_in),
+        "requests_measured": len(cohort),
+        "ttft_p50_ms": round(_pct(ttft, 0.5) * 1e3, 1),
+        "ttft_p90_ms": round(_pct(ttft, 0.9) * 1e3, 1),
+        "ttft_p99_ms": round(_pct(ttft, 0.99) * 1e3, 1),
+        "ttft_mean_ms": round(mean(ttft) * 1e3, 1),
+        "queue_mean_ms": round(mean(ph["queue"]) * 1e3, 1),
+        "pre_engine_mean_ms": round(mean(ph["pre_engine"]) * 1e3, 1),
+        "load_mean_ms": round(mean(ph["load"]) * 1e3, 1),
+        "load_reap_lag_mean_ms": round(mean(ph["load_reap_lag"]) * 1e3, 2),
+        "promote_wait_mean_ms": round(mean(ph["promote_wait"]) * 1e3, 1),
+        "prefill_mean_ms": round(mean(ph["prefill"]) * 1e3, 1),
+        "ext_hit_pct": round(100 * ext / prompt, 2),
+        "local_hit_pct": round(100 * local / prompt, 2),
+        "computed_pct": round(100 * (prompt - ext - local) / prompt, 2),
+        "mean_prompt_tokens": round(prompt / len(cohort), 1) if cohort else 0.0,
+        "loaded_requests_pct": round(100 * len(ph["load"]) / len(cohort), 1) if cohort else 0.0,
+        "kv_usage_mean": round(area / covered, 4) if covered > 0 else 0.0,
+        "load_gbs": round(loaded * block_bytes / window / 1e9, 3) if window > 0 else 0.0,
+        "store_gbs": round(stored * block_bytes / window / 1e9, 3) if window > 0 else 0.0,
+        "steps": len(win_steps),
+        "busy_steps": len(busy),
+        "step_mean_ms": round(mean([s[1] for s in busy]) * 1e3, 2),
+        "step_gpu_mean_ms": round(mean([s[2] for s in busy]) * 1e3, 2),
+        "step_host_mean_ms": round(mean([s[1] - s[2] for s in busy]) * 1e3, 2),
+        "step_tokens_mean": round(mean([s[3] for s in busy]), 1),
+        "gpu_busy": round(gpu_area / window, 4) if window > 0 else 0.0,
+        "lookup_retries": sum(r.lookup_retries for r in cohort),
+    }
+    return counts, ph
+
+
+def bench_serving(manager, worker, ring, block_bytes, *, args, world_size: int,
+                  lookup_order: str = LOOKUP_FIRST, convs=None, clock=None) -> list[BenchResult]:
+    """vLLM 0.30 serving a trace, with vLLM's scheduling and the model's GPU compute
+    modelled (serving_sched.py) and Certus real: every lookup, touch, load, store and
+    get_finished() goes to the connector, at the step vLLM would make it.
+
+    Requests come from --trace (serving_trace.py): conversations whose turns share their
+    earlier turns' 64-token blocks. Load: --streams N clients each sending one conversation's
+    turns in order, the next after the previous one's last token (+ --gap), the closed loop
+    of the real run; or --arrival-rate R (Poisson, open loop), or --trace-times (the trace's
+    own timestamps). Each request reaches the scheduler --pre-engine-ms after it is sent
+    (the API server's work before the engine sees it). Each engine step: submit the
+    previous step's stores, schedule (serving_sched.Scheduler: running first, then waiting
+    first come first served under --max-num-batched-tokens, --max-num-seqs and the free GPU
+    KV blocks of --gpu-kv-tokens, GPU prefix cache, one load job per request with an
+    external hit, a store job per request for the blocks it computes), wait the step's
+    modelled GPU time (StepModel: --step-fixed-ms, --step-us-per-token,
+    --step-ns-per-token-ctx), poll get_finished() once.
+
+    Reported: see serving_stats; TTFT is the request's send to the end of the step that
+    computes its prompt's last token."""
+    t_wall0 = time.perf_counter()
+    if convs is None:
+        if _aiperf_replay(args):
+            convs = (serving_trace.load_aiperf_sessions(args.trace,
+                                                        max_sessions=args.max_conversations),)
+            if not convs[0]:
+                raise RuntimeError(f"--trace {args.trace}: no conversations")
+            print(f"  {len(convs[0])} conversations for the aiperf replay "
+                  f"(loaded in {time.perf_counter() - t_wall0:.1f} s)")
+        else:
+            convs = serving_trace.load_trace(args.trace, args.trace_format,
+                                             max_conversations=args.max_conversations,
+                                             max_context=args.max_context)
+            if not convs:
+                raise RuntimeError(f"--trace {args.trace}: no conversations")
+            print(f"  {len(convs)} conversations, {sum(len(c.turns) for c in convs)} requests "
+                  f"(loaded in {time.perf_counter() - t_wall0:.1f} s)")
+    touch_first = lookup_order == TOUCH_FIRST
+    phases = _inflight_phases("touch", "lookup", "prepare_load", "submit_load", "complete_load",
+                              "prepare_store", "store_touch", "submit_store", "complete_store",
+                              "take_events")
+    loop = _StepLoop(manager, worker, phases, touch_first=touch_first, drain_events=True)
+    conn = _ServingConnector(loop, manager, phases, touch_first=touch_first,
+                             alias=args.gpu_kv_alias_blocks)
+    cfg = serving_sched.SchedulerConfig(
+        max_num_batched_tokens=args.max_num_batched_tokens, max_num_seqs=args.max_num_seqs,
+        num_gpu_blocks=args.gpu_kv_tokens // serving_sched.BLOCK_TOKENS,
+        certus_fix=not args.stock_scheduler)
+    sched = serving_sched.Scheduler(cfg, conn)
+    model = serving_sched.StepModel(args.step_fixed_ms / 1e3, args.step_us_per_token / 1e6,
+                                    args.step_ns_per_token_ctx / 1e9)
+    salt = f"certus-serving-bench:{args.seed}".encode()
+    factory = serving_trace.RequestFactory(salt, args.output_tokens,
+                                           pre_engine_s=args.pre_engine_ms / 1e3)
+    clock = clock or serving_sched.RealClock()
+    t0 = clock.now()
+    t_measure = t0 + args.serve_warmup_s
+    t_end = t_measure + args.min_duration
+    workload = _serving_workload(args, convs, factory, t0, t_end)
+    last_print = [t0, 0]
+
+    def progress(out, done, t_start, t_stop):
+        last_print[1] += len(done)
+        if t_stop - last_print[0] >= 60:
+            last_print[0] = t_stop
+            print(f"  [{t_stop - t0:7.0f} s] steps {sched.steps}  finished {last_print[1]}  "
+                  f"running {len(sched.running)}  waiting {len(sched.waiting) + len(sched.skipped)}  "
+                  f"KV {100 * sched.pool.usage():.0f}%", flush=True)
+
+    loop.sample(t0)
+    try:
+        with loop.cleanup():
+            est = serving_sched.run_engine(
+                sched, workload, model, clock, t_end_arrivals=t_end, idle_s=VLLM_IDLE_SLEEP_S,
+                t_cancel=t_end + args.drain_timeout_s if args.drain_timeout_s > 0 else None,
+                host_in_model=args.step_model_includes_host, on_step=progress)
+    finally:
+        _remove_keys(ring, list(conn.store_keys), world_size)
+    wall = clock.now() - t0
+    loop.sample(t0 + wall)
+    counts, ph = serving_stats(factory.made, est.step_samples, conn.reaped, t_measure=t_measure,
+                               t_end=t_end, block_bytes=block_bytes,
+                               t_cancel=t_end + args.drain_timeout_s if args.drain_timeout_s > 0 else None)
+    counts["preemptions"] = sched.num_preemptions
+    counts["cancelled"] = sched.cancelled
+    counts["store_flushes"] = est.flushes
+    counts["store_flush_ms"] = round(est.flush_s * 1e3, 1)
+    counts["gpu_prefix_evictions"] = sched.pool.evictions
+    window = t_end - t_measure
+    label = serving_label(args)
+    req_phases = {n: NearestRankTiming(n, list(v)) for n, v in ph.items()}
+    loaded = sum(n for t, k, n in conn.reaped if k == "load" and t_measure <= t <= t_end)
+    req_r = BenchResult(label=f"Serving Requests ({label})", total_blocks=loaded,
+                        total_bytes=loaded * block_bytes, wall_seconds=window,
+                        phases=req_phases, export_counts=True)
+    req_r.counts = counts
+    lst, sst = loop.load_stats, loop.store_stats
+    job_phases = dict(phases)
+    job_phases["load_job"], job_phases["load_transfer"] = lst.job, lst.transfer
+    job_phases["store_job"], job_phases["store_transfer"] = sst.job, sst.transfer
+    stored = sum(n for t, k, n in conn.reaped if k == "store" and t_measure <= t <= t_end)
+    job_r = BenchResult(label=f"Serving Jobs ({label})", total_blocks=loaded + stored,
+                        total_bytes=(loaded + stored) * block_bytes, wall_seconds=window,
+                        phases=job_phases, export_counts=True)
+    job_r.counts = {"load_jobs": lst.jobs, "store_jobs": sst.jobs, "blocks_loaded": lst.blocks,
+                    "blocks_stored": sst.blocks, "store_drops": sst.misses,
+                    "load_gbs": counts["load_gbs"], "store_gbs": counts["store_gbs"]}
+    req_r.print_report()
+    job_r.print_report()
+    _print_inflight_summary(lst, wall, "load")
+    _print_inflight_summary(sst, wall, "store")
+    c = counts
+    print(f"  Serving: {c['requests_per_s']:.3f} requests/s ({c['requests']} in {window:.0f} s)  "
+          f"TTFT p50 {c['ttft_p50_ms'] / 1e3:.2f} s p90 {c['ttft_p90_ms'] / 1e3:.2f} s "
+          f"p99 {c['ttft_p99_ms'] / 1e3:.2f} s mean {c['ttft_mean_ms'] / 1e3:.2f} s "
+          f"({c['requests_measured']} requests)")
+    print(f"  per request: pre-engine {c['pre_engine_mean_ms'] / 1e3:.2f} s  queue "
+          f"{c['queue_mean_ms'] / 1e3:.2f} s (load {c['load_mean_ms'] / 1e3:.2f} s, reap lag "
+          f"{c['load_reap_lag_mean_ms']:.1f} ms, promote wait {c['promote_wait_mean_ms']:.0f} ms)  "
+          f"prefill {c['prefill_mean_ms'] / 1e3:.2f} s")
+    print(f"  tokens: external {c['ext_hit_pct']:.1f}%  local {c['local_hit_pct']:.1f}%  "
+          f"computed {c['computed_pct']:.1f}%  (mean prompt {c['mean_prompt_tokens']:.0f})  "
+          f"GPU KV usage {100 * c['kv_usage_mean']:.1f}%  load {c['load_gbs']:.2f} GB/s  "
+          f"store {c['store_gbs']:.2f} GB/s")
+    print(f"  steps {c['steps']} ({c['busy_steps']} computing, mean {c['step_mean_ms']:.1f} ms = "
+          f"GPU {c['step_gpu_mean_ms']:.1f} + host {c['step_host_mean_ms']:.1f}, "
+          f"{c['step_tokens_mean']:.0f} tokens)  GPU busy {100 * c['gpu_busy']:.0f}%  "
+          f"preemptions {c['preemptions']}")
+    if c["requests_measured"] < 200:
+        print(f"  NOTE: {c['requests_measured']} requests measured: p99 is about their maximum; "
+              f"use a longer --min-duration for a stable tail")
+    return [req_r, job_r]
 
 
 # ── mixed store+load under eviction pressure ───────────────────────────────
@@ -2133,21 +2581,7 @@ def bench_scheduler_step(
         while start < len(req_keys) and req_keys[start] in gpu_cached:
             start += 1
         rest = req_keys[start:]
-        t0 = time.perf_counter()
-        if touch_first:
-            manager.touch(req_keys)
-            phases["touch"].record(time.perf_counter() - t0)
-            t0 = time.perf_counter()
-        hits = []
-        for k in rest:
-            if not manager.lookup(k):
-                break
-            hits.append(k)
-        phases["lookup"].record(time.perf_counter() - t0)
-        if not touch_first:
-            t0 = time.perf_counter()
-            manager.touch(req_keys)
-            phases["touch"].record(time.perf_counter() - t0)
+        hits = _lookup_and_touch(manager, rest, req_keys, phases, touch_first=touch_first)
         busy = {loading[k] for k in hits if k in loading}
         if busy:
             total_delays += 1
@@ -2791,6 +3225,9 @@ def build_parser() -> argparse.ArgumentParser:
             "  contention     Loads and stores in flight together on one worker, write-through\n"
             "                 live, after a load-alone reference\n"
             "  scheduler-step Full scheduler step simulation with multi-request prefix sharing\n"
+            "  serving        A trace served by a model of vLLM 0.30's scheduler (chunked prefill,\n"
+            "                 GPU prefix cache, KV-pool admission, modelled GPU step time) on the\n"
+            "                 real connector: TTFT, requests/s; not in 'all'. Needs --trace\n"
             "\n"
             "Without --mode, runs the default mode (or --pattern if given).\n"
             "--job-blocks 16 --inflight 1 runs default mode's passes one 16-block job at a time.\n"
@@ -2910,7 +3347,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-eviction", action="store_true",
                         help="Skip the eviction-pressure benchmark")
     parser.add_argument("--mode", type=str, default=None,
-                        choices=["default", *ALL_MODES[1:], "all"],
+                        choices=["default", *ALL_MODES[1:], "serving", "all"],
                         help="Benchmark mode (omit for default or --pattern; "
                              "'all' runs every mode sequentially)")
     parser.add_argument("--hit-ratio", type=float, default=0.75,
@@ -2947,6 +3384,90 @@ def build_parser() -> argparse.ArgumentParser:
                         help="(default, contention) store jobs outstanding: the default mode's "
                              "store pass (default --inflight) and contention's stores (default "
                              "1: loads are the larger stream in serving)")
+    parser.add_argument("--store-interval-ms", type=float, default=0.0,
+                        help="(contention) Start at most one store job per this many ms, e.g. a "
+                             "workload's per-session append rate times its sessions (default 0: "
+                             "as fast as the store slots allow)")
+    # ── serving (a model of vLLM 0.30's scheduler; serving_sched.py, serving_trace.py) ──
+    parser.add_argument("--trace", type=str, default=None,
+                        help="(serving) Requests: a nested cc-traces-weka JSONL (one conversation "
+                             "per line, requests[] with in/out/hash_ids) or a flat mooncake JSONL "
+                             "(one request per line)")
+    parser.add_argument("--trace-format", choices=("auto", "nested", "flat"), default="auto",
+                        help="(serving) --trace's format (default: from its first line)")
+    parser.add_argument("--max-conversations", type=int, default=0,
+                        help="(serving) Use the trace's first N conversations (default 0: all)")
+    parser.add_argument("--max-context", type=int, default=262144,
+                        help="(serving) Drop requests with more prompt tokens than this "
+                             "(default 262144, vLLM's max_model_len in the real run; 0: keep all)")
+    parser.add_argument("--streams", type=int, default=4,
+                        help="(serving) Closed loop: requests in flight (default 4). With --replay "
+                             "aiperf the real run's --prefill-concurrency; with --replay simple "
+                             "clients each sending one conversation's turns in order")
+    parser.add_argument("--replay", choices=("aiperf", "simple"), default="aiperf",
+                        help="(serving) Closed loop: aiperf (default, nested traces) replays the "
+                             "trace as aiperf 0.12 did in the real run (conversations cut at "
+                             "261,632 tokens and split into chains, the recorded idle gaps within "
+                             "a chain, --streams slots held to the first token, child turns "
+                             "first, a new conversation only when nothing is ready); simple: "
+                             "--streams clients, --gap between turns (flat traces always)")
+    parser.add_argument("--gap", choices=("none", "think", "idle"), default="none",
+                        help="(serving) --replay simple: wait between a turn's last token and the "
+                             "next turn: none (default), think (the trace's think_time), idle "
+                             "(t_k - t_(k-1) - api_time_(k-1))")
+    parser.add_argument("--gap-cap-s", type=float, default=0.0,
+                        help="(serving) Cap of --gap in seconds (default 0: uncapped)")
+    parser.add_argument("--arrival-rate", type=float, default=0.0,
+                        help="(serving) Requests per second arriving as a Poisson process (an "
+                             "open loop over --streams conversations at a time) instead of the "
+                             "closed loop. Default 0: the closed loop")
+    parser.add_argument("--trace-times", action="store_true",
+                        help="(serving) Requests arrive at the trace's own timestamps "
+                             "(conversations all starting at once) instead of the closed loop")
+    parser.add_argument("--trace-speed", type=float, default=1.0,
+                        help="(serving) --trace-times faster by this factor (default 1)")
+    parser.add_argument("--output-tokens", type=str, default="1",
+                        help="(serving) Output tokens per request: a number (default 1, the "
+                             "real run's prefill-only case: TTFT is the whole request) or 'trace' "
+                             "(the trace's); more than 1 adds decode steps")
+    parser.add_argument("--serve-warmup-s", type=float, default=0.0,
+                        help="(serving) Seconds before the measured window (default 0: the real "
+                             "run measured from its cold start)")
+    parser.add_argument("--max-num-batched-tokens", type=int, default=8192,
+                        help="(serving) vLLM's token budget per step (default 8192)")
+    parser.add_argument("--max-num-seqs", type=int, default=128,
+                        help="(serving) vLLM's running-request limit (default 128)")
+    parser.add_argument("--gpu-kv-tokens", type=int, default=359952,
+                        help="(serving) vLLM's GPU KV pool in tokens, in 64-token blocks "
+                             "(default 359952: the real run's A100-40GB pool)")
+    parser.add_argument("--gpu-kv-alias-blocks", type=int, default=0,
+                        help="(serving) Allocate only this many GPU blocks; pool block b moves "
+                             "to/from physical block b mod N (for a pool that does not fit the "
+                             "GPU; transfers still move every byte). Default 0: the whole pool")
+    parser.add_argument("--step-fixed-ms", type=float, default=None,
+                        help="(serving) Modelled GPU time per step that computes anything "
+                             "(default: the fit to the real run, see README)")
+    parser.add_argument("--step-us-per-token", type=float, default=None,
+                        help="(serving) Modelled GPU time per computed token (default: the fit)")
+    parser.add_argument("--step-ns-per-token-ctx", type=float, default=None,
+                        help="(serving) Modelled GPU time per (computed token x context token) "
+                             "of attention (default: the fit)")
+    parser.add_argument("--pre-engine-ms", type=float, default=None,
+                        help="(serving) Time from a request's send until the scheduler can see "
+                             "it (the API server's work; default: see README)")
+    parser.add_argument("--drain-timeout-s", type=float, default=120.0,
+                        help="(serving) After the window, requests still without their last "
+                             "token this many seconds later are cancelled and not measured, as "
+                             "aiperf's --benchmark-grace-period 120 did in the real run "
+                             "(default 120; 0: drain without limit)")
+    parser.add_argument("--step-model-includes-host", action="store_true",
+                        help="(serving) The step model's time includes the step's host work "
+                             "(the fit to a real run does): sleep only what is left of it after "
+                             "the benchmark's own connector calls. Default: add the model's time "
+                             "to them, so changes to the connector's host cost show in full")
+    parser.add_argument("--stock-scheduler", action="store_true",
+                        help="(serving) vLLM 0.30 without the certus fix (PR #600: finished "
+                             "loads are scheduled before new admissions); it can deadlock")
     parser.add_argument("--step-us", type=float, default=100.0,
                         help="poll interval for finished transfers, every mode: N (default 100) "
                              "sleeps N us between polls, and is the in-flight passes' scheduler "
@@ -2997,6 +3518,8 @@ def resolve_args(parser, argv=None, mode: str | None = None) -> argparse.Namespa
             for key, val in INFLIGHT_SHAPES[args.shape].items():
                 if key not in ("observation", "assumed") and key not in explicit:
                     setattr(args, key, val)
+    if mode == "serving":
+        _resolve_serving(parser, args, explicit, mode_all)
     if args.pieces_per_block is None:
         # Every mode: vLLM's per-layer layout (the siblings' --layers default is 32 too).
         args.pieces_per_block = INFLIGHT_DEFAULTS["pieces_per_block"]
@@ -3022,6 +3545,9 @@ def resolve_args(parser, argv=None, mode: str | None = None) -> argparse.Namespa
         if "num_blocks" not in explicit and not (args.preset and "num_blocks" in COLD_PRESETS[args.preset]):
             args.num_blocks = max(1, min(INFLIGHT_MAX_BLOCKS,
                                          int(tier_usable_blocks * INFLIGHT_TIER_SHARE)))
+        if mode == "contention" and not (math.isfinite(args.store_interval_ms)
+                                         and args.store_interval_ms >= 0):
+            _fail(parser, mode_all, mode, "--store-interval-ms must be finite and >= 0")
         if mode == "contention":
             for key, val in CONTENTION_STORE_DEFAULTS.items():
                 if getattr(args, key) is None:
@@ -3071,6 +3597,56 @@ def resolve_args(parser, argv=None, mode: str | None = None) -> argparse.Namespa
     return args
 
 
+def _resolve_serving(parser, args, explicit: dict, mode_all: bool) -> None:
+    """--mode serving's defaults and checks (it is not an in-flight mode: no working set,
+    no job slots)."""
+    mode = "serving"
+    for key, val in SERVING_DEFAULTS.items():
+        if key not in explicit and not (args.preset and key in COLD_PRESETS[args.preset]):
+            setattr(args, key, val)
+    for key, val in (("step_fixed_ms", SERVING_STEP_FIXED_MS),
+                     ("step_us_per_token", SERVING_STEP_US_PER_TOKEN),
+                     ("step_ns_per_token_ctx", SERVING_STEP_NS_PER_TOKEN_CTX),
+                     ("pre_engine_ms", SERVING_PRE_ENGINE_MS)):
+        if getattr(args, key) is None:
+            setattr(args, key, val)
+    if not args.trace:
+        _fail(parser, mode_all, mode, "--trace is required (a cc-traces-weka or mooncake JSONL)")
+    if args.output_tokens != "trace":
+        try:
+            if int(args.output_tokens) < 1:
+                raise ValueError
+        except ValueError:
+            _fail(parser, mode_all, mode, "--output-tokens must be a number >= 1 or 'trace'")
+    floats = ("min_duration", "serve_warmup_s", "arrival_rate", "trace_speed", "gap_cap_s",
+              "drain_timeout_s",
+              "step_fixed_ms", "step_us_per_token", "step_ns_per_token_ctx", "pre_engine_ms")
+    if not all(math.isfinite(getattr(args, k)) for k in floats):
+        _fail(parser, mode_all, mode, "--" + ", --".join(k.replace("_", "-") for k in floats)
+              + " must be finite")
+    if args.min_duration <= 0:
+        _fail(parser, mode_all, mode, "--min-duration must be > 0")
+    if any(getattr(args, k) < 0 for k in floats):
+        _fail(parser, mode_all, mode, "--serve-warmup-s, --arrival-rate, --gap-cap-s and the "
+              "step and pre-engine times must be >= 0")
+    if args.trace_speed <= 0:
+        _fail(parser, mode_all, mode, "--trace-speed must be > 0")
+    if args.arrival_rate > 0 and args.trace_times:
+        _fail(parser, mode_all, mode, "--arrival-rate and --trace-times exclude each other")
+    for name in ("streams", "max_num_batched_tokens", "max_num_seqs"):
+        if getattr(args, name) < 1:
+            _fail(parser, mode_all, mode, f"--{name.replace('_', '-')} must be >= 1")
+    if args.max_conversations < 0 or args.max_context < 0 or args.gpu_kv_alias_blocks < 0:
+        _fail(parser, mode_all, mode, "--max-conversations, --max-context and "
+              "--gpu-kv-alias-blocks must be >= 0")
+    if args.gpu_kv_tokens < serving_sched.BLOCK_TOKENS:
+        _fail(parser, mode_all, mode, f"--gpu-kv-tokens must be >= {serving_sched.BLOCK_TOKENS}")
+    if args.verify:
+        _fail(parser, mode_all, mode, "--verify is not supported in serving mode")
+    if args.shape:
+        _fail(parser, mode_all, mode, "--shape does not apply to serving mode")
+
+
 def gpu_blocks(args) -> int:
     """GPU blocks the run's regions hold (store and load share them for the in-flight
     modes). The in-flight passes address one slot range per job in flight (loads
@@ -3079,6 +3655,10 @@ def gpu_blocks(args) -> int:
     working set. The other modes size by --num-blocks (and scheduler-step by a step's
     keys)."""
     mode = args.run_mode
+    if mode == "serving":
+        # The GPU KV pool in 64-token blocks (physical blocks with --gpu-kv-alias-blocks).
+        pool = args.gpu_kv_tokens // serving_sched.BLOCK_TOKENS
+        return max(1, min(pool, args.gpu_kv_alias_blocks) if args.gpu_kv_alias_blocks else pool)
     if mode == "default":
         blocks = max(args.bs, args.inflight * args.job_blocks,
                      args.store_inflight * args.store_job_blocks)
@@ -3134,6 +3714,26 @@ def run_params(args, gpus) -> dict:
             "load_unit": args.load_unit,
             "requests": args.requests,
         })
+    if mode == "contention":
+        extra["store_interval_ms"] = args.store_interval_ms
+    if mode == "serving":
+        extra.update({
+            "trace": os.path.basename(args.trace or ""), "trace_format": args.trace_format,
+            "max_conversations": args.max_conversations, "max_context": args.max_context,
+            "streams": args.streams, "replay": args.replay, "gap": args.gap,
+            "gap_cap_s": args.gap_cap_s,
+            "arrival_rate": args.arrival_rate, "trace_times": args.trace_times,
+            "trace_speed": args.trace_speed, "output_tokens": args.output_tokens,
+            "max_num_batched_tokens": args.max_num_batched_tokens,
+            "max_num_seqs": args.max_num_seqs, "gpu_kv_tokens": args.gpu_kv_tokens,
+            "gpu_kv_alias_blocks": args.gpu_kv_alias_blocks,
+            "step_fixed_ms": args.step_fixed_ms, "step_us_per_token": args.step_us_per_token,
+            "step_ns_per_token_ctx": args.step_ns_per_token_ctx,
+            "pre_engine_ms": args.pre_engine_ms, "stock_scheduler": args.stock_scheduler,
+            "drain_timeout_s": args.drain_timeout_s,
+            "step_model_includes_host": args.step_model_includes_host,
+            "serve_warmup_s": args.serve_warmup_s, "min_duration": args.min_duration,
+            "step_us": args.step_us, "seed": args.seed})
     if mode == "prefix-miss":
         extra["hit_ratio"] = args.hit_ratio
     elif mode == "scheduler-step":
@@ -3150,6 +3750,7 @@ def run_params(args, gpus) -> dict:
 
 
 def main():
+    assert torch.cuda.is_available(), "CUDA GPU required"
     parser = build_parser()
     first = parser.parse_args()
     top_mode = first.mode or ("pattern" if first.pattern else "default")
@@ -3228,11 +3829,13 @@ def main():
                      f"certus-server with --channels {need * tp} or more")
 
     for m, a in resolved.items():
-        if m in INFLIGHT_MODES or m == "scheduler-step":
+        if m in INFLIGHT_MODES or m in ("scheduler-step", "serving"):
             # Jobs beyond the pool's threads queue in the executor (as in vLLM, whose
             # pool has 4 threads); each running job holds a channel, the main thread one.
             if m == "scheduler-step":
                 jobs = sum(sched_step_slots(a.num_blocks, a.requests_per_step, a.inflight)[1:])
+            elif m == "serving":
+                jobs = a.workers         # one load job per request: as many as the pool runs
             elif m == "contention":
                 jobs = a.inflight + a.store_inflight
             else:
@@ -3265,6 +3868,15 @@ def main():
             w = worker_class()(ring, regions, a.block_bytes, executor, rank=0, world_size=tp)
         return regions, tensors, blocks, w
 
+    if args.run_mode == "serving":
+        # The GPU KV pool is allocated whole (19.7 GiB at the defaults); say how to alias it
+        # rather than fail inside the allocation.
+        need = gpu_blocks(args) * args.block_bytes
+        free, _total = torch.cuda.mem_get_info(args.gpu)
+        if need > free - 2**30:
+            fit = max(1, int((free - 2**30) // args.block_bytes))
+            sys.exit(f"error: the GPU KV pool needs {need / 2**30:.1f} GiB on GPU {args.gpu}, "
+                     f"{free / 2**30:.1f} GiB free: use --gpu-kv-alias-blocks {fit} (or fewer)")
     regions, tensors, max_blocks, worker = make_worker(args)
     retired: list = []   # --mode all: earlier modes' regions and workers
 
@@ -3290,9 +3902,16 @@ def main():
             retired.append((regions, tensors, worker))
             regions, tensors, max_blocks, worker = make_worker(a)
         results: list[BenchResult] = []
-        keys = make_content_keys(a.num_blocks)
+        keys = make_content_keys(a.num_blocks) if mode != "serving" else []
         verifier = (_ByteVerifier(tensors).bind(max_blocks)
                     if mode in INFLIGHT_MODES and a.verify else None)
+
+        if mode == "serving":
+            print(f"\n  Mode: serving ({serving_label(a)})")
+            print(f"  GPU KV pool: {a.gpu_kv_tokens // serving_sched.BLOCK_TOKENS} blocks of 64 "
+                  f"tokens, {max_blocks} allocated ({max_blocks * a.block_bytes / 2**30:.1f} GiB)")
+            return bench_serving(manager, worker, ring, acct_block_bytes, args=a, world_size=tp,
+                                 lookup_order=a.lookup_order)
 
         if mode == "pattern":
             overrides = {}
@@ -3338,11 +3957,12 @@ def main():
             results.append(r)
 
         else:  # default, contention: the in-flight passes
-            set_gib = a.num_blocks * a.block_bytes / 2**30
+            set_gib = a.num_blocks * a.block_bytes * tp / 2**30
             print(f"\n  Tier assumed: {a.tier_gib:g} GiB x {a.eviction_threshold:g} = "
                   f"{a.tier_gib * a.eviction_threshold:.1f} GiB usable; working set "
-                  f"{a.num_blocks} blocks = {set_gib:.1f} GiB"
-                  + ("" if a.num_blocks <= int(a.tier_gib * 2**30 * a.eviction_threshold // a.block_bytes)
+                  f"{a.num_blocks} blocks" + (f" x {tp} TP shards" if tp > 1 else "")
+                  + f" = {set_gib:.1f} GiB"
+                  + ("" if a.num_blocks * tp <= int(a.tier_gib * 2**30 * a.eviction_threshold // a.block_bytes)
                      else "  (larger than the tier: the stores wait for the write-through)"))
             # Each pass leaves its working set on the server; remove it even when the
             # pass fails, so a next process on the same server (a grid's next cell, same
