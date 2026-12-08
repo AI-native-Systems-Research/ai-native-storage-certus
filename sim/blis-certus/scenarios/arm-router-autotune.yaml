@@ -1,0 +1,21 @@
+# The llm-d router plugins the November 2026 aggregated Certus arms placed requests with
+# (deploy/llm-d/profiles/a30/certus-fetch/router-values.yaml): the baseline's prefix-affinity
+# filter and token-load scorer over the approximate prefix producer and the in-flight load
+# producer. The peer-selection plugins of that profile (token-producer, precise prefix producer,
+# p2p-source-producer) are left out: in the no-fetch arm (3a) KV events were off, so they named no
+# source.
+apiVersion: llm-d.ai/v1alpha1
+kind: EndpointPickerConfig
+plugins:
+- type: single-profile-handler
+- type: approx-prefix-cache-producer
+- type: inflight-load-producer
+- type: prefix-cache-affinity-filter
+- type: token-load-scorer
+- type: max-score-picker
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: prefix-cache-affinity-filter
+  - pluginRef: token-load-scorer
+  - pluginRef: max-score-picker

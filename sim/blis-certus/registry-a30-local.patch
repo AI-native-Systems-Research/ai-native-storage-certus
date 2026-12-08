@@ -1,0 +1,85 @@
+diff --git a/substrate/registry/coefficients/cost-model-attention.yaml b/substrate/registry/coefficients/cost-model-attention.yaml
+index 41c939c02..b55eff674 100644
+--- a/substrate/registry/coefficients/cost-model-attention.yaml
++++ b/substrate/registry/coefficients/cost-model-attention.yaml
+@@ -405,7 +405,8 @@ coefficients:
+       rationale: >
+         The fraction of the dense-GEMM efficiency ramp a prefill attention kernel reaches: 0.38, so it achieves well under what a well-shaped matmul does at the same token count, which is why reusing the ramp unmodified under-predicts. This is a fraction OF THE bf16 ramp this registry carries, so it is only valid against that ramp -- a relane of gemm_eps_max_bf16 changes the denominator and this value must be refitted with it. Fitted jointly with attention_prefill_floor over 27574 points (vllm/0.25.0); geometric error 1.671x.
+   - attention_prefill_work_scale:
+-      value: 0.46
++      # LOCAL CALIBRATION (blis-calibration-2026-11): fitted 2026-12-05 to A30 step times measured on vLLM 0.34 (pin 0fda86a35419; fit_a30_steptime_034.py, steptime-034.json; RMS log 0.248 -> 0.053)
++      value: 0.815697367185548
+       units: dimensionless
+       method: transferred
+       fitted: false
+diff --git a/substrate/registry/coefficients/cost-model-fabric.yaml b/substrate/registry/coefficients/cost-model-fabric.yaml
+index d826cc8c6..2830ccbf1 100644
+--- a/substrate/registry/coefficients/cost-model-fabric.yaml
++++ b/substrate/registry/coefficients/cost-model-fabric.yaml
+@@ -45,12 +45,16 @@ coefficients:
+       rationale: >
+         ASSUMED: no public multi-node measurement of 800 Gb/s InfiniBand XDR (ConnectX-8) payload throughput was found, and this project made none. Taken equal to the ib-400g collective-level fraction, 0.811: the same transport (InfiniBand RDMA, NCCL over one NIC per GPU), the same estimator of the 400G entry, and no 800G figure that would move it. Assumed equal to ib-400g; no 800G measurement. The line rate (100 GB/s per GPU, per direction) is the vendor's: NVIDIA's Blackwell Ultra Datasheet states 800 Gbps ConnectX-8 networking per GPU. RANGE 0.70-0.99, wider below than ib-400g's because a faster NIC is harder to fill: at 800 Gb/s a PCIe Gen5 x16 host link (about 63 GB/s each way) cannot carry the NIC's rate, which is why ConnectX-8 exposes PCIe Gen6 (up to 48 lanes) and direct GPU-to-NIC paths, and a deployment without them would sit far below this value. Both bounds are judgement, not figures read from a source. Because the kernel multiplies the nominal rate by this one number, the price of a handoff over ib-800g is exactly half that over ib-400g for the same bytes and the same efficiency; a measured 800G efficiency below 0.811 would lengthen it. Replace with a measurement when one exists. Reproduce with scripts/emit_fabric.py.
+   - fabric_bandwidth_efficiency:
+-      value: 0.811
++      # LOCAL CALIBRATION (blis-calibration-2026-11): refitted 2026-12-02 to the P/D Certus arm c13-1-arm1 (held out fx2-1-arm1); an effective NIXL handoff rate, not the fabric
++      value: 0.26
+       units: dimensionless
+-      method: assumed
+-      fitted: false
++      method: calibrated
++      fitted: true
++      validated:
++        - "held-out run fx2-1-arm1 (the same P/D Certus fetch arm two days later): TTFT p50 per turn, RMS log error 0.035-0.041 on turns 1-7 over 4 seeds"
+       scope: {fabric: [roce-200g]}
+       sources:
++        - {kind: measured_case, cite: "c13-1-arm1: the November 2026 split P/D Certus fetch arm (1P:3D Qwen3-8B on A30, NIXL over RoCEv2 200 Gb/s), TTFT p50 per turn", role: primary}
+         - {kind: discussion, cite: "https://route179.dev/2026/07/21/dgx-spark-nccl-roce-benchmarking (2026-07-21; page sha256 07379fe826ab5049065f087054d6dab0778ca0526101c47b86c47ded04761baf): 2x DGX Spark RoCEv2, ib_write_bw 98.04 + 98.04 Gb/s, all_gather_perf busbw 24.20 GB/s at 16 GiB", role: supporting}
+       rationale: >
+         ASSUMED: no public multi-node measurement of a RoCE-200G rail on an HGX host was found, and InferenceX CollectiveX runs no RoCE pool. Taken equal to the ib-400g collective-level fraction, 0.811, on the reasoning that RoCEv2 over a switched Ethernet fabric does not outperform InfiniBand at scale (DeepEP's README: fully tested with InfiniBand, theoretically compatible with RoCE). RANGE 0.70-0.97. The upper end is the one public RoCEv2 measurement found: two DGX Spark (GB10) nodes, cabled directly with no switch, two 100G links merged (NCCL 2.28.9): all_gather busbw 24.2 GB/s at 16 GiB over 25 GB/s nominal = 0.968, and ib_write_bw 2 x 98.04 Gb/s over 200 = 0.980. That is a best case with no switch, two ranks and no congestion, not this fabric, so it bounds the value and does not set it. The lower end allows for congestion and PFC/ECN tuning on a shared lossless Ethernet fabric, which no public figure pins. Replace with a measurement when one exists. Reproduce with scripts/emit_fabric.py.
+diff --git a/substrate/registry/coefficients/cost-model-offload-tiers.yaml b/substrate/registry/coefficients/cost-model-offload-tiers.yaml
+index e334f1999..4d2a69a4b 100644
+--- a/substrate/registry/coefficients/cost-model-offload-tiers.yaml
++++ b/substrate/registry/coefficients/cost-model-offload-tiers.yaml
+@@ -143,6 +143,18 @@ coefficients:
+         - {kind: discussion, cite: "inference-sim PR #1594 (commit 3673d3655e), the kv_offload_devices section of defaults.yaml, split into blis-catalog at b20b7f1: a representative class seeded with no source cited", role: primary}
+       rationale: >
+         ASSUMED CLASS, not a datasheet figure: an object store reached over the network (first-byte latency 30 ms). The figure is the one inference-sim's defaults seeded with the comment 'representative device classes seeded for the multi-tier offload holes; operators override per run for their hardware'. Neither that comment, that pull request nor blis-catalog's history cites a datasheet, benchmark or other source for it, and a class is not a product, so no single datasheet could state it. It is the same on every chip because nothing about the class depends on the GPU. The caveat is its size: a device's sustained rate under a deep queue, and a store's latency under load, can sit well below the rate of a drive's datasheet maximum, and TierTime divides the rate by the queue depth rather than modelling saturation. To replace it, name a product and measure it: sequential small transfers at queue depths 1 to 32 and 4 KiB to 1 MiB, then fit floor + bytes / rate per direction as fit_host_link.py does for host memory.
++  - offload_tier_cpu_dram_read_rate:
++      value: 20500.0
++      units: bytes_per_us
++      method: measured
++      fitted: false
++      scope: {hardware: [a30]}
++      rationale: >
++        LOCAL CALIBRATION (blis-calibration-2026-11): the host-to-GPU copy rate an A30 achieves for
++        Certus's contiguous 2.36 MB blocks, which is what these runs move, in place of the cpu_dram
++        read rate transferred from the h100.
++      sources:
++        - {kind: measured_case, cite: "certus-connector-bench warm loads on the A30 host (Lenovo ThinkSystem SR665), its NUMA-0 A30, 2.36 MB blocks, 1,024-block jobs at one in flight: 20.5 GB/s (2026-12-01)", role: primary}
+   - offload_tier_cpu_dram_read_rate:
+       value: 27058.0
+       units: bytes_per_us
+diff --git a/substrate/registry/coefficients/cost-model-primitives.yaml b/substrate/registry/coefficients/cost-model-primitives.yaml
+index e36009789..95a3484a6 100644
+--- a/substrate/registry/coefficients/cost-model-primitives.yaml
++++ b/substrate/registry/coefficients/cost-model-primitives.yaml
+@@ -1854,7 +1854,8 @@ coefficients:
+       rationale: >
+         The fraction of this part's bfloat16 peak a large, well-shaped matmul asymptotically reaches, on vLLM's own linear kernel rather than the generic `torch_flow` path the TRT-LLM sweep measures. Envelope rather than mean: a cost model predicts what a well-shaped GEMM achieves. Least-squares residual 0.0540 over 74 token counts.
+   - gemm_eps_max_bf16:
+-      value: 1
++      # LOCAL CALIBRATION (blis-calibration-2026-11): fitted 2026-12-05 to A30 step times measured on vLLM 0.34 (pin 0fda86a35419; fit_a30_steptime_034.py, steptime-034.json; RMS log 0.248 -> 0.053)
++      value: 0.6726261764197752
+       units: dimensionless
+       method: transferred
+       fitted: false
+@@ -1877,7 +1878,8 @@ coefficients:
+       rationale: >
+         The token count at which the ramp reaches half its asymptote, so it sets how fast a widening batch approaches peak. Fitted jointly with gemm_eps_max_bf16 on the same envelope; residual 0.0540.
+   - gemm_m_half_bf16:
+-      value: 109
++      # LOCAL CALIBRATION (blis-calibration-2026-11): fitted 2026-12-05 to A30 step times measured on vLLM 0.34 (pin 0fda86a35419; fit_a30_steptime_034.py, steptime-034.json; RMS log 0.248 -> 0.053)
++      value: 34
+       units: tokens
+       method: transferred
+       fitted: false

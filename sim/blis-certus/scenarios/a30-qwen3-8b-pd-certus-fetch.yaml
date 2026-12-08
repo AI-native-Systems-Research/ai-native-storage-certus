@@ -1,0 +1,129 @@
+# The November 2026 split P/D Certus arm WITH remote fetch (arm 1, profile pd-certus-rdma; run
+# c13-1-arm1): 1 prefill + 3 decode A30 engines, each vLLM with MultiConnector[NixlConnector,
+# OffloadingConnector(CertusShmqOffloadingSpec)], one Certus instance per socket. The decode pods'
+# llm-d sidecar runs --kv-connector=nixlv2 --enable-p2p-pull, so a router-named source becomes
+# remote_kv_source on the PREFILL request, and the prefill pod's Certus fetches the session's newest
+# blocks from the decode pod's Certus that stored them.
+#
+# Differences from the run, stated:
+#   - Layout. The run used two hosts: the prefill pod and one decode pod on one host (the prefill on
+#     its socket 1, away from the NIC), two decode pods on the other. BLIS pools take whole nodes, so
+#     here the prefill has a node of its own and the decodes two: no host is shared, and the
+#     prefill's fetches pay no far-socket crossing.
+#   - NIXL handoff. The coefficient sets include cost-model-fabric, so P/D KV moves at the fabric's
+#     nominal 25 GB/s times fabric_bandwidth_efficiency. The calibrated registry copy sets that to
+#     0.33 for roce-200g, FITTED to this arm's TTFT on turns 1-7 (RMS log error 0.029) and held out
+#     on fx2-1-arm1 (0.025-0.033): an effective 8.25 GB/s handoff. That absorbs NIXL's per-layer
+#     64 KiB pieces. Without it, the upstream assumed 0.811, TTFT runs 0.08-0.22 s low.
+#   - Fetch timing. qp_bytes_per_second 6.0e9 was fitted on the aggregated arm's whole-history
+#     moves (~1,000 blocks a fetch); this arm's fetches are ~126 blocks, so it tests that fit.
+#
+#   blis-certus run --scenarios scenarios --scenario a30-qwen3-8b-pd-certus-fetch.yaml \
+#     --num-instances 4 --prefill-instances 1 --decode-instances 3 --seed 401 \
+#     --workload-spec scenarios/longdoc-interleaved-workload.yaml
+# Minimal P/D Certus-with-fetch example (not a calibrated arm): 1 prefill node, 1 decode node.
+kind: Scenario
+name: a30-qwen3-8b-pd-certus-fetch
+engine: {kind: vllm}
+
+model: qwen3-8b
+coefficients: [cost-model-primitives, cost-model-collectives, cost-model-host-overheads, cost-model-attention, cost-model-recurrent, cost-model-memory, cost-model-offload-tiers, cost-model-fabric]
+
+cluster:
+  hardware: a30
+  fabric: roce-200g      # mlx5 ConnectX, RoCEv2 at 200 Gb/s
+  nodes: 3              # one more than the run's two hosts: pools take whole nodes (see above)
+  gpus_per_node: 2
+
+---
+kind: Deployment
+name: a30-qwen3-8b-pd-certus-fetch
+
+pools:
+  - role: prefill
+    nodes: 1
+    parallel: {tp: 1, pp: 1, dp: 1, enable_expert_parallel: false}
+    engine:
+      block_size: 64   # vLLM 0.34 CUDA default (see a30-qwen3-8b-agg.yaml)
+      max_model_len: 24576
+      gpu_memory_utilization: 0.90
+      kv_cache_memory_bytes: 5483003904
+      async_scheduling: false
+      kv_events_config: {enable_kv_cache_events: true}
+    offload:                       # prefill: offload_prompt_only unstated, vLLM's default true
+      connector: OffloadingConnector
+      spec: CertusShmqOffloadingSpec
+      connector_options: {spec_module_path: certus_shmq_connector.spec}
+      tiers:
+        - {tier: cpu_dram, bytes: 8589934592}
+  - role: decode
+    nodes: 2
+    parallel: {tp: 1, pp: 1, dp: 1, enable_expert_parallel: false}
+    engine:
+      block_size: 64   # vLLM 0.34 CUDA default (see a30-qwen3-8b-agg.yaml)
+      max_model_len: 24576
+      gpu_memory_utilization: 0.90
+      kv_cache_memory_bytes: 5483003904
+      async_scheduling: false
+      kv_events_config: {enable_kv_cache_events: true}
+    offload:                       # decode: offload_prompt_only false, as the decode entrypoint
+      connector: OffloadingConnector
+      spec: CertusShmqOffloadingSpec
+      connector_options: {spec_module_path: certus_shmq_connector.spec, offload_prompt_only: false}
+      tiers:
+        - {tier: cpu_dram, bytes: 8589934592}
+# MultiConnector = [NixlConnector, OffloadingConnector], NIXL first (the engine's assumed order).
+pd_transfer: {connector: MultiConnector}
+
+kv_stores:
+  - plugin: certus
+    options:
+      # Every instance's drives, which a socket overrides field by field. The measured host
+      # (a Lenovo ThinkSystem SR665) has 4 NUMA-local Intel D7-P5620 3.2 TB (SSDPF2KE032T9L, PCIe Gen4
+      # x4, MDTS 128 KiB) a socket, under SPDK, and Certus reads a socket's drives from that socket
+      # only. Rates MEASURED there (2026-11-30) with SPDK's
+      # spdk_nvme_perf: 128 KiB sequential I/O, queue depth 128, a socket's four drives at once on its
+      # own CPUs and memory, reading a region a 90 s write pass had just written. Per drive: writes
+      # 3,428 (NUMA 0) and 3,388 MiB/s (NUMA 1); reads 5,693 MiB/s on NUMA 0 and 5,006 on NUMA 1,
+      # repeated within 1% (22.8 against 20.1-20.3 GiB/s a socket), although one drive alone reads
+      # 7,010 MiB/s on either and the two sockets' root complexes look alike. Fitting the arm's TTFT
+      # alone had given 6.0e9. The per-command latencies are still the model's uncalibrated defaults.
+      drives: {count: 4, read_bytes_per_second: 5.97e9, write_bytes_per_second: 3.57e9}
+      # Each host: two sockets, one A30 each, one Certus instance per socket; the NIC on socket 0.
+      host:
+        nic_socket: 0
+        sockets:
+          - gpus: [0]
+            memory_tier_bytes: 8589934592   # --memory-tier-size 8G (certus-server-numa-fc2a2b80-8G.yaml)
+            channels: 16
+          - gpus: [1]
+            memory_tier_bytes: 8589934592
+            channels: 16
+            drives: {read_bytes_per_second: 5.25e9}   # NUMA 1 reads slower with all four busy (see drives:)
+      # Where this deployment's own values come from (the plugin's manifest records them).
+      provenance:
+        drives.read_bytes_per_second: {provenance: measured, source: "Lenovo ThinkSystem SR665 (2x AMD EPYC 7343, 512 GB), 2x NVIDIA A30 PCIe, NVIDIA BlueField-3 (ConnectX-7) NIC, 8x Intel D7-P5620 3.2 TB NVMe under SPDK's userspace NVMe driver; SPDK spdk_nvme_perf, 128 KiB sequential reads, queue depth 128, a socket's four drives at once: 5,693 MiB/s a drive on NUMA 0, 5,006 on NUMA 1"}
+        drives.write_bytes_per_second: {provenance: measured, source: "Lenovo ThinkSystem SR665 (2x AMD EPYC 7343, 512 GB), 2x NVIDIA A30 PCIe, NVIDIA BlueField-3 (ConnectX-7) NIC, 8x Intel D7-P5620 3.2 TB NVMe under SPDK's userspace NVMe driver; SPDK spdk_nvme_perf, 128 KiB sequential writes, queue depth 128, a socket's four drives at once: 3,428 and 3,388 MiB/s a drive"}
+        timing.fetch.one_way_us: {provenance: measured, source: "Lenovo ThinkSystem SR665 (2x AMD EPYC 7343, 512 GB), 2x NVIDIA A30 PCIe, NVIDIA BlueField-3 (ConnectX-7) NIC, 8x Intel D7-P5620 3.2 TB NVMe under SPDK's userspace NVMe driver; half the ~219 us per-batch cost measured on the RDMA fetch path"}
+        timing.fetch.qp_bytes_per_second: {provenance: fitted, source: "fitted to the A30 fetch arm's whole-history pulls at turn 6 (0.66 s against 0.70 s measured)"}
+        timing.load.pieces_per_key: {provenance: measured, source: "Lenovo ThinkSystem SR665 (2x AMD EPYC 7343, 512 GB), 2x NVIDIA A30 PCIe, NVIDIA BlueField-3 (ConnectX-7) NIC, 8x Intel D7-P5620 3.2 TB NVMe under SPDK's userspace NVMe driver; the P/D arm's fetch_bytes / fetch_hits = 2,359,296 B, 36 x 64 KiB pieces (LBHNC)"}
+      policy: lru
+      event_tier: CPU                 # CERTUS_EVENT_MEDIUM=cpu: the tier p2p-source-producer counts
+      timing:
+        # P/D runs the stock OffloadingConnector beside NIXL, whose layout is LBHNC: a 16-token block
+        # is 36 x 64 KiB pieces (fetch_bytes / fetch_hits = 2,359,296 B in the arm).
+        load: {pieces_per_key: 36}
+        store: {pieces_per_key: 36}
+        # Remote fetch. one_way_us 110: half the ~219 us per-batch cost measured on the RDMA path.
+        # qp_bytes_per_second 6.0e9 is FITTED, not measured: the effective rate of one connection's
+        # fetch, which reproduces the arm's pulled turns (TTFT p50 of whole-history pulls at turn 6,
+        # about 1,000 blocks: 0.66 s against 0.70 s measured; all pulled turns 0.67 against 0.63 s).
+        # The raw queue pair measured 12.5 GB/s (14.85 x 84%); per-entry and window costs not
+        # modelled separately take the rest. A hand test of one moved turn gave ~6.8 GB/s.
+        fetch: {one_way_us: 110, qp_bytes_per_second: 6.0e9}
+router:
+  endpoint_picker_config: pd-router-certus.yaml   # the arm's llm-d plugins, verbatim
+  # The real router's flags: BLIS's standalone-pool defaults, plus the experimental-plugins flag the
+  # certus-fetch router values set, since p2p-source-producer is registered Alpha.
+  epp_flags: ["--endpoint-selector=llm-d.ai/inference-serving=true", "--endpoint-target-ports=8000", "--allow-experimental-plugins=true"]
+  sidecar: {kv_connector: nixlv2, enable_p2p_pull: true}   # decode sidecar: --kv-connector=nixlv2 --enable-p2p-pull

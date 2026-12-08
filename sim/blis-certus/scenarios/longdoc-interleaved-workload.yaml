@@ -1,0 +1,44 @@
+# The client of the November 2026 KV-offload arms, as a BLIS workload (experiment: does a phase
+# concurrency limit reproduce it?).
+#
+# Real client: benchmarks/kv-offload-replay/longdoc_router.py --num-convs 40 --concurrency 6
+# --order interleaved --output-tokens 2000 --ignore-eos, LONGDOC_DOC_TOKENS=4000
+# LONGDOC_QUESTIONS=8: 40 conversations over distinct ~4000-token documents, 8 turns each; 6
+# worker threads take the next ready turn from one FIFO queue that starts with turn 0 of all 40;
+# a conversation's next turn joins the back of the queue when its last one answers; no think
+# time. Turn k's prompt is turn k-1's prompt + its answer + a question, so it grows ~2009 tokens
+# per turn (measured mean prompt tokens: 4019, 6028, 8037, ... 18086).
+version: "2"
+seed: 403                 # the arm's seed (400 + 3)
+category: reasoning
+aggregate_rate: 1000.0    # all 40 sessions arrive within the first ~40 ms
+num_requests: 320         # 40 sessions x 8 rounds
+
+phases:
+  - {name: measured, num_requests: 320, concurrency: 6}
+
+clients:
+  - id: longdoc
+    phase: measured
+    tenant_id: longdoc
+    slo_class: standard
+    rate_fraction: 1.0
+    streaming: true
+    arrival: {process: poisson}
+    # Round 0 is the 4019-token document + first question (input_distribution); each later round
+    # adds a short question after the accumulated context, the previous prompt and its 2000-token
+    # answer (multi_turn.follow_up_input_distribution).
+    input_distribution: {type: constant, params: {value: 4019}}
+    output_distribution: {type: constant, params: {value: 2000}}
+    reasoning:
+      reason_ratio_distribution: {type: constant, params: {value: 0}}
+      multi_turn:
+        max_rounds: 8
+        think_time_us: 0
+        context_growth: accumulate
+        # ~9 tokens is the measured question size: the arm's mean prompt tokens per turn,
+        # 4019 6028 8037 10045 12053 14065 16075 18086, step by 2009 2009 2008 2008 2012 2010
+        # 2011, i.e. 9 9 8 8 12 10 11 over the 2000-token answer (mean 9.57). A constant 9
+        # reproduces them best (least squares over the 8 turns: 9 -> residuals 0 0 0 -1 -2 +1 +2
+        # +4, sum of squares 26; 10 -> 0 -1 -2 -4 -6 -4 -4 -3, 98).
+        follow_up_input_distribution: {type: constant, params: {value: 9}}

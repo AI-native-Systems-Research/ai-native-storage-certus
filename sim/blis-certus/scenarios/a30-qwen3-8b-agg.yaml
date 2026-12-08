@@ -1,0 +1,46 @@
+# Calibration scenario for the Certus prototype: the deployment of the November 2026 arm
+# agg_certus_nofetch (run c13-3a-arm3a of the November 2026 KV-offload arms, benchmarks/llm-d-kv-offload-arms in this repository), with NO
+# offload, so BLIS's A30 step pricing and KV budget can be checked before Certus enters.
+#
+# Real deployment (repo-snap/tree deploy/llm-d/profiles/a30/{agg,certus}): Qwen/Qwen3-8B, one A30
+# per vLLM pod, TP1, 4 pods on two hosts (two A30s per host, one per socket),
+# gpu_memory_utilization 0.90, max_model_len 24576, no async scheduling, hybrid KV manager off,
+# vLLM's default block size. vLLM on the cluster was 0.30; blis-vllm models 0.33.0.
+#
+#   blis run --scenarios scenarios --scenario a30-qwen3-8b-agg.yaml --num-instances 4 ...
+kind: Scenario
+name: a30-qwen3-8b-agg
+engine: {kind: vllm}
+
+model: qwen3-8b
+coefficients: [cost-model-primitives, cost-model-collectives, cost-model-host-overheads, cost-model-attention, cost-model-recurrent, cost-model-memory]
+
+cluster:
+  hardware: a30
+  fabric: roce-200g      # mlx5 ConnectX, RoCEv2 at 200 Gb/s on both hosts
+  nodes: 2
+  gpus_per_node: 2
+
+---
+kind: Deployment
+name: a30-qwen3-8b-agg
+
+pools:
+  - role: colocated
+    nodes: 2
+    parallel: {tp: 1, pp: 1, dp: 1, enable_expert_parallel: false}
+    engine:
+      # MEASURED (2026-12-07, vllm:cache_config_info on a live arm pod): block_size 64,
+      # num_gpu_blocks 581. The deployment sets no --block-size; vLLM 0.34's CUDA default is 64
+      # (CacheConfig.DEFAULT_BLOCK_SIZE, vllm/config/cache.py at 0fda86a35419). 0.30's was 16.
+      block_size: 64
+      max_model_len: 24576
+      gpu_memory_utilization: 0.90
+      # The KV cache the November arm's A30 pods got: vLLM 0.30.0 logged "GPU KV cache size:
+      # 37,184 tokens" (5.11 GiB) on every pod, which c13_sequence.sh checked. BLIS's memory model
+      # derives 34,112 from gpu_memory_utilization, so the measured size is stated here, as vLLM's
+      # --kv-cache-memory would: 2,324 blocks x 16 tokens x 147,456 bytes a token.
+      kv_cache_memory_bytes: 5483003904
+      async_scheduling: false
+router:
+  endpoint_picker_config: arm-router.yaml   # the arms' llm-d plugins

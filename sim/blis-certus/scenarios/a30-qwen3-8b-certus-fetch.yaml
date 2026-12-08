@@ -1,0 +1,115 @@
+# The November 2026 aggregated Certus arm WITH fetch (arm 3b, profile certus-fetch): the no-fetch
+# scenario a30-qwen3-8b-certus.yaml plus KV events, Certus blocks reported as the CPU tier, and the
+# router's peer selection (arm-router-fetch.yaml).
+# The November 2026 arm agg_certus_nofetch (run c13-3a-arm3a,
+# benchmarks/llm-d-kv-offload-arms/ in the Certus repo) with Certus as an external KV store:
+# a30-qwen3-8b-agg.yaml plus the offload block and a kv_stores entry for the Certus model.
+#
+# The real vLLM configuration (deploy/llm-d/profiles/a30/certus/entrypoint-certus.sh) is
+# kv_connector CertusConnector (module certus_shmq_connector.connector), spec_name
+# CertusShmqOffloadingSpec, spec_module_path certus_shmq_connector.spec, offload_prompt_only false,
+# self-describing KV events. CertusConnector is vLLM's OffloadingConnector asking for a contiguous
+# KV layout, so the scenario names OffloadingConnector, and the layout shows as one copy piece per
+# key in the plugin's options.
+#
+#   blis-certus run --scenarios scenarios --scenario a30-qwen3-8b-certus-fetch.yaml \
+#     --num-instances 4 --workload-spec scenarios/longdoc-interleaved-workload.yaml
+kind: Scenario
+name: a30-qwen3-8b-certus-fetch
+engine: {kind: vllm}
+
+model: qwen3-8b
+coefficients: [cost-model-primitives, cost-model-collectives, cost-model-host-overheads, cost-model-attention, cost-model-recurrent, cost-model-memory, cost-model-offload-tiers]
+
+cluster:
+  hardware: a30
+  fabric: roce-200g      # mlx5 ConnectX, RoCEv2 at 200 Gb/s
+  nodes: 2
+  gpus_per_node: 2
+
+---
+kind: Deployment
+name: a30-qwen3-8b-certus-fetch
+
+pools:
+  - role: colocated
+    nodes: 2
+    parallel: {tp: 1, pp: 1, dp: 1, enable_expert_parallel: false}
+    engine:
+      # ASSUMED: vLLM's CUDA default block size (not set by the deployment).
+      block_size: 64   # vLLM 0.34 CUDA default (see a30-qwen3-8b-agg.yaml)
+      # The router's token producer renders prompts at http://render:8000, which BLIS answers for
+      # the model servers only when they run with --enable-scale-out (vLLM 0.34 gates the render
+      # routes behind it). The real deployment's render pod is a vLLM 0.30 CPU server, which serves
+      # them without the flag. Without this, every request's data preparation fails and placement
+      # loses its prefix affinity.
+      enable_scale_out: true
+      max_model_len: 24576
+      gpu_memory_utilization: 0.90
+      # The KV cache the November arm's A30 pods got: vLLM 0.30.0 logged "GPU KV cache size:
+      # 37,184 tokens" (5.11 GiB) on every pod, which c13_sequence.sh checked. BLIS's memory model
+      # derives 34,112 from gpu_memory_utilization, so the measured size is stated here, as vLLM's
+      # --kv-cache-memory would: 2,324 blocks x 16 tokens x 147,456 bytes a token.
+      kv_cache_memory_bytes: 5483003904
+      async_scheduling: false
+      # KV events for the router's precise prefix producer (the profile's CERTUS_KV_EVENTS).
+      kv_events_config: {enable_kv_cache_events: true}
+
+offload:
+  connector: OffloadingConnector
+  spec: CertusShmqOffloadingSpec
+  connector_options:
+    spec_module_path: certus_shmq_connector.spec
+    offload_prompt_only: false    # as the real entrypoint; vLLM's default true offloads prompt blocks only
+  tiers:
+    - {tier: cpu_dram, bytes: 8589934592}     # one Certus instance's memory tier, as the engine sees it
+
+kv_stores:
+  - plugin: certus
+    options:
+      # Every instance's drives, which a socket overrides field by field. The measured host
+      # (a Lenovo ThinkSystem SR665) has 4 NUMA-local Intel D7-P5620 3.2 TB (SSDPF2KE032T9L, PCIe Gen4
+      # x4, MDTS 128 KiB) a socket, under SPDK, and Certus reads a socket's drives from that socket
+      # only. Rates MEASURED there (2026-11-30) with SPDK's
+      # spdk_nvme_perf: 128 KiB sequential I/O, queue depth 128, a socket's four drives at once on its
+      # own CPUs and memory, reading a region a 90 s write pass had just written. Per drive: writes
+      # 3,428 (NUMA 0) and 3,388 MiB/s (NUMA 1); reads 5,693 MiB/s on NUMA 0 and 5,006 on NUMA 1,
+      # repeated within 1% (22.8 against 20.1-20.3 GiB/s a socket), although one drive alone reads
+      # 7,010 MiB/s on either and the two sockets' root complexes look alike. Fitting the arm's TTFT
+      # alone had given 6.0e9. The per-command latencies are still the model's uncalibrated defaults.
+      drives: {count: 4, read_bytes_per_second: 5.97e9, write_bytes_per_second: 3.57e9}
+      # Each host: two sockets, one A30 each, one Certus instance per socket; the NIC on socket 0.
+      host:
+        nic_socket: 0
+        sockets:
+          - gpus: [0]
+            memory_tier_bytes: 8589934592   # --memory-tier-size 8G (certus-server-numa-fc2a2b80-8G.yaml)
+            channels: 16
+          - gpus: [1]
+            memory_tier_bytes: 8589934592
+            channels: 16
+            drives: {read_bytes_per_second: 5.25e9}   # NUMA 1 reads slower with all four busy (see drives:)
+      # Where this deployment's own values come from (the plugin's manifest records them).
+      provenance:
+        drives.read_bytes_per_second: {provenance: measured, source: "Lenovo ThinkSystem SR665 (2x AMD EPYC 7343, 512 GB), 2x NVIDIA A30 PCIe, NVIDIA BlueField-3 (ConnectX-7) NIC, 8x Intel D7-P5620 3.2 TB NVMe under SPDK's userspace NVMe driver; SPDK spdk_nvme_perf, 128 KiB sequential reads, queue depth 128, a socket's four drives at once: 5,693 MiB/s a drive on NUMA 0, 5,006 on NUMA 1"}
+        drives.write_bytes_per_second: {provenance: measured, source: "Lenovo ThinkSystem SR665 (2x AMD EPYC 7343, 512 GB), 2x NVIDIA A30 PCIe, NVIDIA BlueField-3 (ConnectX-7) NIC, 8x Intel D7-P5620 3.2 TB NVMe under SPDK's userspace NVMe driver; SPDK spdk_nvme_perf, 128 KiB sequential writes, queue depth 128, a socket's four drives at once: 3,428 and 3,388 MiB/s a drive"}
+        timing.fetch.one_way_us: {provenance: measured, source: "Lenovo ThinkSystem SR665 (2x AMD EPYC 7343, 512 GB), 2x NVIDIA A30 PCIe, NVIDIA BlueField-3 (ConnectX-7) NIC, 8x Intel D7-P5620 3.2 TB NVMe under SPDK's userspace NVMe driver; half the ~219 us per-batch cost measured on the RDMA fetch path"}
+        timing.fetch.qp_bytes_per_second: {provenance: fitted, source: "fitted to the A30 fetch arm's whole-history pulls at turn 6 (0.66 s against 0.70 s measured)"}
+      policy: lru
+      event_tier: CPU                 # CERTUS_EVENT_MEDIUM=cpu: the tier p2p-source-producer counts
+      timing:
+        load: {pieces_per_key: 1}           # CertusConnector's contiguous layout
+        store: {pieces_per_key: 1}
+        # Remote fetch. one_way_us 110: half the ~219 us per-batch cost measured on the RDMA path.
+        # qp_bytes_per_second 6.0e9 is FITTED, not measured: the effective rate of one connection's
+        # fetch, which reproduces the arm's pulled turns (TTFT p50 of whole-history pulls at turn 6,
+        # about 1,000 blocks: 0.66 s against 0.70 s measured; all pulled turns 0.67 against 0.63 s).
+        # The raw queue pair measured 12.5 GB/s (14.85 x 84%); per-entry and window costs not
+        # modelled separately take the rest. A hand test of one moved turn gave ~6.8 GB/s.
+        fetch: {one_way_us: 110, qp_bytes_per_second: 6.0e9}
+router:
+  endpoint_picker_config: arm-router-fetch.yaml   # the arms' llm-d plugins
+  # The real router's flags: BLIS's standalone-pool defaults, plus the experimental-plugins flag the
+  # certus-fetch router values set, since p2p-source-producer is registered Alpha.
+  epp_flags: ["--endpoint-selector=llm-d.ai/inference-serving=true", "--endpoint-target-ports=8000", "--allow-experimental-plugins=true"]
+  sidecar: {kv_connector: offloading}   # the profile's routing sidecar runs --kv-connector=offloading (certus-fetch/patch.yaml)
