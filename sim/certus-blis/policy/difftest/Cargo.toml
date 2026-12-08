@@ -1,0 +1,49 @@
+# Differential-test driver for sim/certus-blis/policy: replays a JSON op sequence through one
+# of Certus's eviction-policy crates and prints each op's result as a JSON line.
+# difftest_test.go builds it (`cargo build --release --manifest-path ...`) and runs it.
+#
+# Standalone: its own workspace, NOT a member of the repo's root workspace. The crates are
+# reached through the symlinks in linked/ (into ../../../../lib and ../../../../components)
+# rather than by their real paths, because Cargo, resolving a non-member path dependency's
+# `edition.workspace = true`, searches its ancestors for a workspace root and stops with an
+# error at lib/component-framework/Cargo.toml, which holds only a comment. Through the
+# symlinks the nearest ancestor manifest is this one, so this workspace supplies what those
+# crates inherit: [workspace.package], [workspace.lints], [workspace.dependencies] (copied
+# from the root Cargo.toml).
+[package]
+name = "certus-blis-policy-difftest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+members = ["."]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.81"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+component-core = { path = "linked/component-core" }
+component-macros = { path = "linked/component-macros" }
+component-framework = { path = "linked/component-framework" }
+interfaces = { path = "linked/interfaces" }
+# interfaces' optional `spdk` feature names it; never enabled here.
+spdk-sys = { path = "../../../../lib/spdk-sys" }
+
+[dependencies]
+component-core.workspace = true
+interfaces.workspace = true
+eviction-policy-lru = { path = "linked/eviction-policy-lru" }
+eviction-policy-optimized = { path = "linked/eviction-policy-optimized" }
+eviction-policy-session-lists = { path = "linked/eviction-policy-session-lists" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
