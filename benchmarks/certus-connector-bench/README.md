@@ -180,6 +180,8 @@ is printed only; the YAML, CSV and `--output` carry Store Thread and Load Thread
 `Load service throughput` prints both. The two-thread mode, one 16-block batch at a time with a
 second manager and worker, is gone; its numbers are not comparable with these.
 
+`--store-interval-ms M` paces the stores: at most one store job starts every M ms (for a workload's per-session append rate times its sessions), instead of as fast as the store slots allow, which saturates the link and is a stress test.
+
 #### Scheduler-step mode (`--mode scheduler-step`)
 
 Simulates continuous-batching scheduler steps, driven as vLLM 0.30's offloading connector is (`offloading/scheduler.py`, `worker.py`), on the same step loop as the in-flight passes:
@@ -210,6 +212,166 @@ python benchmarks/certus-connector-bench/bench_connector_lifecycle.py \
 ```
 
 Reports throughput (blocks loaded plus stored, over the timed window), steps/s and requests/s, prefix hit and suffix store counts, per-call phases (lookup, touch, prepare_load, submit_load, prepare_store, store_touch, submit_store, complete_load, complete_store, take_events; `step` = one tick's scheduling work; `reap_call` = the one `get_finished()` per tick) and each job's submit-to-reap time (`load_job`, `store_job`), with jobs outstanding and concurrency per direction.
+
+#### Serving mode (`--mode serving`)
+
+A trace served by a model of vLLM 0.30's V1 scheduler, with Certus real: every lookup, touch,
+load, store and `get_finished()` goes to the connector at the step vLLM would make it, and only
+vLLM's scheduling and the model's GPU compute are modelled. The result is time to first token
+(TTFT) as serving sees it: most of it is waiting in vLLM's queue for room in the GPU KV pool,
+which the tier's load speed and the order loads finish in decide. Code: `serving_sched.py`
+(scheduler, KV pool, engine loop), `serving_trace.py` (traces, keys, load generation),
+`serving_calibrate.py` (fit and validation against a real run). Not in `--mode all`.
+
+- **The scheduler** (vLLM 0.30.0 `v1/core/sched/scheduler.py` with the certus fix of PR #600,
+  `benchmarks/kv-offload-replay/vllm-fix-kvload-hol/`; `--stock-scheduler` drops the fix).
+  Each step: running requests first, then waiting ones first come first served, within
+  `--max-num-batched-tokens` (8192), `--max-num-seqs` (128) and the free blocks of the GPU KV
+  pool (`--gpu-kv-tokens`, 359,952: the real run's A100-40GB pool, in 64-token blocks). A new
+  request's prompt must fit the pool whole; the first request that does not fit stops the
+  loop (head of line). A running request that needs a block preempts the last running one.
+- **GPU prefix cache.** A finished request's blocks stay cached (LRU, evicted by allocation):
+  a later turn of the conversation hits its prefix locally, capped at `num_tokens - 1` in
+  vLLM's 16-token blocks. Only the rest is looked up in Certus (to the first miss; every key
+  of the request is touched). Hits become one load job per request: the request allocates its
+  blocks (an async load must fit the free blocks minus what in-flight prefills still need),
+  waits as `WAITING_FOR_REMOTE_KVS` until the step's one `get_finished()` reaps the job, and
+  is scheduled for the rest in the next step. A request whose hits another request is loading
+  waits for that load and then hits the GPU cache.
+- **Compute.** Chunked prefill under the token budget; with `--output-tokens` above 1, one
+  decode token per running request per step. A step's GPU time is
+  `--step-fixed-ms + --step-us-per-token × N + --step-ns-per-token-ctx × A`, N the tokens
+  computed and A the attention pairs (n × (s + n/2) per request of n tokens from position s),
+  slept through while the connector's threads move data; the step's host work (the real
+  connector calls) adds to it (`--step-model-includes-host`: the model's time includes it, and
+  only the rest is slept). Defaults: the fit below. An idle step (only loads in flight)
+  polls every 1 ms, as vLLM's engine core does.
+- **Stores.** Each step stores, per scheduled request, the full blocks it computes
+  (prepare_store and touch in the step, submitted at the start of the next); blocks loaded
+  from the tier are not stored again, a request without an external hit offers its whole
+  prefix (the tier skips what it holds). A finished request's blocks are freed at once; a
+  block reused while a store still reads it, and a preempted request's stores, are waited
+  for first (vLLM's fences and flush). A store the tier cannot allocate is retried.
+- **Requests** come from `--trace`: the nested CC-weka JSONL (one conversation per line, the
+  default format; `semianalysisai/cc-traces-weka-062126`) or a flat mooncake JSONL. Block i of
+  a request is keyed by a chained hash of its conversation and hash ids 0..i, so later turns
+  share earlier turns' blocks and conversations share nothing.
+- **Load.** `--streams N` requests in flight (a closed loop). With a nested trace,
+  `--replay aiperf` (the default) sends what aiperf 0.12 sent in the real run
+  (`aiperf --custom-dataset-type weka_trace --no-fixed-schedule --concurrency 391
+  --prefill-concurrency N`, reconstructed from its per-request records):
+  - conversations in file order, each cut at its first request over 261,632 prompt tokens
+    (393 → 391);
+  - each split into chains as aiperf's "flattened-agent detection" does: the main line, its
+    forks and one-off requests, and per subagent group a chain of its own (5,634 chains);
+  - within a chain, turn k is sent `max(0, t_k − t_{k−1} − api_time_{k−1})` after turn k−1
+    ends (the recorded idle gap, uncapped); a child chain's first turn as soon as its parent's
+    request before it ends; a main turn after a subagent group as soon as the group ends;
+  - N slots, taken at the send and given back at the first token: a free slot goes to the
+    waiting child turn ready first, then the waiting main turn ready first, then the next
+    conversation's first turn (so only 46–94 of the 391 start in an hour). TTFT is from the
+    send, as aiperf measured it (the wait for a slot is not in it).
+  `--replay simple` (and every flat trace): N clients, each sending one conversation's turns
+  in order, `--gap none|think|idle` (`--gap-cap-s`) after the previous turn. `--arrival-rate R`:
+  Poisson arrivals (open loop) over `--streams` conversations at a time; `--trace-times`: the
+  trace's own timestamps (`--trace-speed`). Every request reaches the scheduler
+  `--pre-engine-ms` after it is sent (the API server's tokenizing and templating of a long
+  prompt; calibrated below).
+- **Reported** (stdout and `--output`; YAML `counts`, CSV `count_*` columns): `requests_per_s`
+  (requests completed in the window), `ttft_p50_ms`/`p90`/`p99` (nearest rank)/`mean`; per
+  request mean `pre_engine` (send to the scheduler), `queue` (to first scheduled after any
+  load: vLLM's queue time), `load` (submit to reaped), `load_reap_lag` (reaped − submit −
+  the job's transfer time: rounding to the step boundary), `promote_wait` (reaped to
+  scheduled), `prefill` (scheduled to first token: vLLM's prefill time); `ext_hit_pct`,
+  `local_hit_pct`, `computed_pct` of prompt tokens; `kv_usage_mean`; `load_gbs`, `store_gbs`;
+  `steps`, `busy_steps`, `step_mean_ms` (= `step_gpu_mean_ms` + `step_host_mean_ms`),
+  `gpu_busy`, `preemptions`, `store_flushes`. The request row's phases hold the per-request
+  samples; the jobs row the connector's per-call timings.
+- **Cohorts.** Rates (requests/s, GB/s, KV usage, GPU busy, steps) count what happened inside
+  the window (`--serve-warmup-s` (default 0) to `+ --min-duration`, steps clipped at its
+  edges; KV usage holds between steps); latencies and token shares follow the requests sent
+  in the window to completion. Nothing is sent after the window; the run then drains for at
+  most `--drain-timeout-s` (120, aiperf's grace period): what is not complete by then is
+  cancelled and not measured (`cancelled`), as aiperf recorded nothing for it. Below 200
+  measured requests the mode prints a note (p99 is then about the maximum).
+- **The server and GPU.** The tier must be configured like the run being reproduced (the
+  CC-weka run: 64 GB DRAM tier, `--memory-tier-size 64G`, and NVMe behind it) and start empty
+  (the run measured from a cold start). Blocks are Qwen2.5-7B-1M fp16's: 64 tokens × 57,344
+  bytes = 3,670,016 bytes in 28 per-layer pieces (`--block-bytes`, `--pieces-per-block`). The
+  whole pool is allocated on the GPU (19.7 GiB at the defaults); if it does not fit,
+  `--gpu-kv-alias-blocks M` allocates M blocks and moves pool block b to/from physical block
+  b mod M (every byte still moves; the data in a block is then not meaningful). `--verify` is
+  not supported here.
+
+Simplifications: the model's blocks are 64 tokens (vLLM's GPU blocks are 16: a request's last
+partial block is rounded up); no partial-tail offload, speculative decoding or
+`long_prefill_token_threshold`; the prompt is
+the trace's `in` (aiperf's server-side prompt was in + ~7 + ~6.5 per turn of chat template);
+aiperf's chain split is a reconstruction (99.6 % of the real run's requests match it).
+
+**Calibration** (`serving_calibrate.py`, offline, the run directory as argument):
+
+```bash
+R=/path/to/ccweka-lowconc-intervals-20261123_090949
+python benchmarks/certus-connector-bench/serving_calibrate.py fit $R          # step model + its error
+python benchmarks/certus-connector-bench/serving_calibrate.py reference $R    # the real numbers per arm
+python benchmarks/certus-connector-bench/serving_calibrate.py compare out.yaml $R --streams 4
+```
+
+`fit` aligns vLLM's 2 s cumulative counters (`kvio.csv`) with aiperf's per-request end
+times; a window in which exactly one request ended gives that request's prompt P, computed
+tokens C and prefill time T, and T = a⌈C/8192⌉ + bC + c(P² − (P−C)²)/2 is fitted
+(non-negative least squares, samples sharing a step with another request trimmed as
+one-sided outliers). On the CC-weka run (all 10 arms pooled, 786 samples):
+**a = 83.08 ms, b = 57.625 µs, c = 2.7345 ns**; per-request prefill time |error| p50 2 %,
+p90 8 % (on every isolated sample, 1,137: p50 3 %, p90 50 %, the long tail from requests
+that shared steps); per Certus arm p50 2 %. a includes the real engine's host time per step,
+which the benchmark adds again from its own connector calls (`step_host_mean_ms`). The
+default `--pre-engine-ms` (440) is the real run's arrival-to-queue time at 4 streams (vLLM's
+e2e − queue − prefill, 1.00 s per request) less the wait for the running step, which the model
+adds itself: with 440 ms the model's pre-engine time is 1.00 s at 4 streams (1.12 / 1.14 s at
+8 / 16, real 1.22 / 1.17).
+
+The scheduler and the replay alone (the model on a virtual clock with an idealized tier of
+12 GB/s shared by the loads in flight, no Certus) reproduce the real Certus arms: TTFT p50 /
+p90 / p99 / mean 3.9 / 12.5 / 33.6 / 5.8 s at 4 streams (real 4.0 / 12.7 / 32.0 / 5.8), 9.0 /
+21.2 / 46.5 / 11.3 s at 8 (real 9.1 / 22.6 / 45.0 / 11.7), 19.6 / 39.9 / 67.7 / 23.7 s at 16
+(real 21.3 / 42.8 / 72.5 / 25.1); queue 3.1 / 8.3 / 20.6 s (real 3.0 / 8.3 / 21.7). With Certus
+real, what the tier adds or removes from that shows in the comparison.
+
+Validation against the real run (needs the GPU and a certus-server configured as above, one
+run per concurrency, each from an empty tier):
+
+```bash
+python benchmarks/certus-connector-bench/bench_connector_lifecycle.py --mode serving \
+    --trace traces.jsonl --streams 4 --min-duration 3600 --output serving-4.yaml
+python benchmarks/certus-connector-bench/serving_calibrate.py compare serving-4.yaml $R --streams 4
+```
+
+Validated 2026-11-30 (A30 host, certus-server-yaml `CERTUS_PROFILE=full-optimized` from unstable
+4e34b72, 64 GiB DRAM tier, eviction 0.9, 32 channels, 4 NVMe drives formatted before each run,
+3,600 s per run) against the real CC-weka run (vLLM 0.30 + aiperf on an A100-40GB, Certus arm);
+model / real:
+
+| | 4 streams | 8 streams | 16 streams |
+|---|---|---|---|
+| TTFT p50 (s) | 3.77 / 3.98 | 8.64 / 9.11 | 19.69 / 21.29 |
+| TTFT p90 (s) | 11.67 / 12.65 | 20.93 / 22.58 | 39.85 / 42.84 |
+| TTFT p99 (s) | 34.49 / 32.01 | 48.53 / 45.03 | 75.15 / 72.50 |
+| TTFT mean (s) | 5.63 / 5.82 | 11.16 / 11.66 | 23.29 / 25.12 |
+| queue mean (s) | 2.72 / 2.99 | 7.76 / 8.29 | 19.80 / 21.70 |
+| prefill mean (s) | 1.76 / 1.76 | 2.07 / 2.07 | 2.19 / 2.17 |
+| GPU KV usage | 0.50 / 0.50 | 0.59 / 0.60 | 0.61 / 0.61 |
+| load GB/s | 2.82 / 2.82 | 3.04 / 2.84 | 2.96 / 2.74 |
+| requests/s | 0.71 / 0.69 | 0.72 / 0.68 | 0.69 / 0.63 |
+
+TTFT is within 3-9 % (slightly low at p50/p90, slightly high at p99); prefill and KV usage match.
+Known differences: local (GPU) prefix hits run high (14.1 % vs 9.0 % at 4 streams; the modelled
+prefix cache keeps blocks a little longer than vLLM's), external hits 1-5 points low, requests/s
+3-8 % high; the step's host time may be counted twice (above; `step_host_mean_ms` 27-41 ms).
+
+Tests (no server or GPU): `python -m pytest benchmarks/certus-connector-bench/tests -q` with
+the `PYTHONPATH` above.
 
 #### Pattern mode (`--pattern`)
 
