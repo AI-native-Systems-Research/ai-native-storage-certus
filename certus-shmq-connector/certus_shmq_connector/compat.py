@@ -22,7 +22,7 @@ Three techniques, each handling a different kind of change:
    touching vLLM's shapes directly. Each version branch lives in exactly one
    place.
 
-Supported (built + smoke-tested) versions: 0.20, 0.22, 0.23, 0.24, 0.26, 0.29, 0.30, 0.34.
+Supported (built + smoke-tested) versions: 0.20, 0.22, 0.23, 0.24, 0.26, 0.29, 0.30, 0.34, 0.35.
 Values in the matrix are seeded from the 0.20 baseline; each is confirmed or corrected
 as the version walk builds and smoke-tests that release. Entries still awaiting
 empirical confirmation on a given version are marked ``# TODO(verify @0.xx)``.
@@ -46,6 +46,20 @@ the transport sends). The scheduler no longer calls ``OffloadingManager.touch``
 ``prepare_store`` / ``complete_store`` also take a keyword ``trigger`` (StoreTrigger),
 which the manager accepts on every version (superset signature, no flag). The v0.34.0
 release differs: it predates StoreTrigger; the superset signature serves it too.
+
+0.35 note: verified against vLLM main at 3b3ffc977c2a (the release BLIS models). The
+manager interface changed (``manager_step_end``): ``commit_hits(keys, req_context)``,
+called after the prefix lookups for the keys a load will read, returns each key's
+source or None (recompute); ``on_step_end(StepEndContext)`` completes the finished
+loads and stores and returns a ``StepResult`` (pending, events, stats), replacing
+``complete_load``, ``complete_store``, ``take_events``, ``has_pending_work`` and
+``get_stats``; ``on_schedule_end`` returns the pending flag; ``prepare_store``'s
+output gained ``keys_to_retry`` (default empty). The manager implements both
+interfaces; on 0.35 ``commit_hits`` sends the TouchCheck ``touch`` sent up to 0.30, so
+committed keys refresh both of the server's pools again. The worker interface and
+``DevicePointers`` are unchanged from 0.34. A layer whose blocks are contiguous only
+within a head now arrives as one canonical tensor per head; ``extract_gpu_ptrs``
+exports one region per tensor, so it needs no branch.
 """
 
 from __future__ import annotations
@@ -65,6 +79,7 @@ SUPPORTED_VERSIONS: tuple[tuple[int, int], ...] = (
     (0, 29),
     (0, 30),
     (0, 34),
+    (0, 35),
 )
 
 
@@ -222,6 +237,12 @@ FEATURES: dict[str, "callable"] = {
     # fill) does not run, so lookups go to the commit-group Check. Verified @0.30
     # (scheduler.py calls it), @0.34 (no call).
     "manager_touch_called": lambda v: v < (0, 34),
+    # ── 0.35 ──
+    # The scheduler calls ``commit_hits`` and ``on_step_end`` (both abstract in the
+    # base) in place of ``complete_load`` / ``complete_store`` / ``take_events`` /
+    # ``has_pending_work``. Declarative: the manager defines both sets. Verified
+    # @0.35 (3b3ffc977c2a, base.py and offloading/scheduler.py), absent @0.34.
+    "manager_step_end": lambda v: v >= (0, 35),
 }
 
 
@@ -242,6 +263,7 @@ class Caps:
     kvcache_layout_enum: bool
     device_pointers_submit: bool
     manager_touch_called: bool
+    manager_step_end: bool
 
 
 def caps_for(v: tuple[int, int]) -> Caps:
@@ -459,6 +481,26 @@ def _lazy_base_attr(name: str):
         return getattr(importlib.import_module("vllm.v1.kv_offload.base"), name)
     except (ImportError, AttributeError) as _e:
         raise _import_error(f"{name} (from vllm.v1.kv_offload.base)", _e)
+
+
+def external_hit_source():
+    """The ``CacheHitSource`` a certus hit reports from ``commit_hits`` (0.35+).
+
+    Certus's Check reply does not say which of its tiers holds a block, so every
+    hit is ``EXTERNAL_UNSPECIFIED``, the value the 0.34 base's ``get_load_source``
+    returned for a manager that does not override it."""
+    import importlib
+
+    try:
+        mod = importlib.import_module("vllm.v1.metrics.cache_hit_source")
+        return mod.CacheHitSource.EXTERNAL_UNSPECIFIED
+    except (ImportError, AttributeError) as _e:
+        raise _import_error("CacheHitSource (from vllm.v1.metrics.cache_hit_source)", _e)
+
+
+def step_result(*, pending: bool, events: list):
+    """Build the ``StepResult`` ``on_step_end`` returns (0.35+; no stats)."""
+    return _lazy_base_attr("StepResult")(pending=pending, events=events, stats=None)
 
 
 def offload_event_medium():

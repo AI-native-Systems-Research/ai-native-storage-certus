@@ -37,6 +37,7 @@ SUPPORTED_VERSIONS: tuple[tuple[int, int], ...] = (
     (0, 29),
     (0, 30),
     (0, 34),
+    (0, 35),
 )
 
 
@@ -117,6 +118,9 @@ def build_fake_vllm(version: tuple[int, int] = (0, 20)) -> None:
         keys_to_store: list
         store_spec: Any
         evicted_keys: list
+        # 0.35 added keys_to_retry with a default; a superset is harmless on
+        # older versions because the connector never passes it.
+        keys_to_retry: list = field(default_factory=list)
 
     class OffloadingManager:
         pass
@@ -226,6 +230,39 @@ def build_fake_vllm(version: tuple[int, int] = (0, 20)) -> None:
             setattr(base, name, obj)
         if version >= (0, 27):
             base.Medium = Medium
+        if version >= (0, 35):
+            # 0.35's step-end interface (vllm/v1/kv_offload/base.py@3b3ffc97), and
+            # the CacheHitSource enum commit_hits maps keys to.
+            @dataclass(frozen=True)
+            class CompletedTransfer:
+                keys: Any
+                req_context: Any
+                trigger: Any
+                success: bool = True
+
+            @dataclass(frozen=True)
+            class StepEndContext:
+                transfers: Any = ()
+
+            @dataclass(frozen=True)
+            class StepResult:
+                pending: bool = False
+                events: list = field(default_factory=list)
+                stats: Any = None
+
+            base.CompletedTransfer = CompletedTransfer
+            base.StepEndContext = StepEndContext
+            base.StepResult = StepResult
+
+            class CacheHitSource(str, Enum):
+                DEVICE = "device"
+                HOST = "host"
+                P2P = "p2p"
+                DISK = "disk"
+                EXTERNAL_UNSPECIFIED = "external_unspecified"
+
+            _module("vllm.v1.metrics")
+            _module("vllm.v1.metrics.cache_hit_source").CacheHitSource = CacheHitSource
         config_mod.OffloadingConfig = OffloadingConfig
     else:
         # ── ≤0.24 layout: split modules (abstract/mediums/spec/worker.worker).
