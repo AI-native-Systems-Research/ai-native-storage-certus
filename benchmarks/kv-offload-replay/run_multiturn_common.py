@@ -628,6 +628,74 @@ def yarn_hf_overrides(model, max_model_len, native=32768):
                              "original_max_position_embeddings": native}}
 
 
+class _HfConfigEdit:
+    """``hf_overrides`` callable: set some config attributes, delete others.
+
+    vLLM takes either a dict (attributes to set) or a callable
+    ``config -> config``. Deleting an attribute needs the callable form. This
+    is a module-level class rather than a closure so it pickles by reference
+    into vLLM's engine-core process."""
+
+    def __init__(self, set_attrs=None, del_attrs=()):
+        self.set_attrs = dict(set_attrs or {})
+        self.del_attrs = tuple(del_attrs)
+
+    def __call__(self, config):
+        for key, value in self.set_attrs.items():
+            setattr(config, key, value)
+        for key in self.del_attrs:
+            if hasattr(config, key):
+                delattr(config, key)
+        return config
+
+    def __repr__(self):
+        return f"_HfConfigEdit(set={sorted(self.set_attrs)}, delete={list(self.del_attrs)})"
+
+
+def dual_chunk_hf_overrides(model, max_model_len):
+    """Return the config attributes to delete so a Qwen2.5-*-1M model runs
+    without dual-chunk attention: ``["dual_chunk_attention_config"]`` when the
+    whole context fits in one chunk, else ``[]``.
+
+    Qwen2.5-*-1M configs carry a ``dual_chunk_attention_config`` (chunk_size
+    262144). vLLM's Qwen2 model then passes ``layer_idx`` and that config to the
+    attention layer, but vLLM no longer ships a dual-chunk backend (none in 0.26
+    or 0.30), so engine init fails with "FlashAttentionImpl.__init__() got an
+    unexpected keyword argument 'layer_idx'". When ``max_model_len`` is at most
+    ``chunk_size`` every sequence is a single chunk, and dual-chunk attention
+    reduces exactly to ordinary causal attention, so removing the config changes
+    nothing numerically. Longer windows raise instead of silently changing the
+    attention math.
+
+    The attribute must be deleted, not set to ``None`` or ``{}``. vLLM 0.30's
+    ``verify_dual_chunk_attention_config`` uses ``hasattr`` and then writes
+    sparse-attention keys into the value, so ``None`` raises TypeError there.
+    Qwen2's layer code tests the value for truthiness, so a ``{}`` it has
+    filled in brings the original failure back."""
+    try:
+        from transformers import PretrainedConfig
+        cfg, _ = PretrainedConfig.get_config_dict(model)
+    except Exception as e:  # noqa: BLE001 — unreadable config: let vLLM report it
+        print(f"[engine] could not read {model} config for the dual-chunk check: {e}",
+              file=sys.stderr)
+        return []
+    dca = cfg.get("dual_chunk_attention_config")
+    if not dca:
+        return []
+    chunk = int(dca.get("chunk_size") or 0)
+    if not max_model_len:  # unset: vLLM uses the model's full native window
+        max_model_len = int(cfg.get("max_position_embeddings") or 0)
+    if not chunk or not max_model_len or max_model_len > chunk:
+        raise SystemExit(
+            f"[engine] {model} uses dual-chunk attention (chunk_size={chunk or '?'}), "
+            f"which this vLLM has no backend for; max_model_len={max_model_len} needs "
+            f"it. Use max_model_len <= {chunk or 'chunk_size'}.")
+    print(f"[engine] dropping dual_chunk_attention_config (max_model_len "
+          f"{max_model_len} <= chunk_size {chunk}: one chunk == full attention)",
+          file=sys.stderr)
+    return ["dual_chunk_attention_config"]
+
+
 def build_engine(engine_kwargs, *, async_mode=False):
     """Construct the vLLM engine from a fully-assembled kwargs dict.
 
@@ -640,7 +708,19 @@ def build_engine(engine_kwargs, *, async_mode=False):
 
     The same ``engine_kwargs`` feed both modes, so a driver flips between batched
     and async by toggling this one flag — the backend config is not duplicated.
+
+    Applies :func:`dual_chunk_hf_overrides` here, so every driver (and so every
+    backend being compared) gets the same model config.
     """
+    engine_kwargs = dict(engine_kwargs)
+    _drop = dual_chunk_hf_overrides(engine_kwargs.get("model", ""),
+                                    int(engine_kwargs.get("max_model_len") or 0))
+    if _drop:
+        _prev = engine_kwargs.get("hf_overrides") or {}
+        if callable(_prev):
+            raise SystemExit("[engine] cannot combine a callable hf_overrides with "
+                             "the dual-chunk attribute removal")
+        engine_kwargs["hf_overrides"] = _HfConfigEdit(set_attrs=_prev, del_attrs=_drop)
     if not async_mode:
         from vllm import LLM
         return LLM(**engine_kwargs)

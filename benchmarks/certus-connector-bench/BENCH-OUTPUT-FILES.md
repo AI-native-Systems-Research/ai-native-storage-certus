@@ -45,7 +45,7 @@ ceilings. Sections:
 | `nvme.drives[]` | Each NVMe drive: PCI BDF, model, firmware, serial, capacity, block size. When drives are on vfio-pci (no kernel block node), model/driver come from `lspci` fallback. |
 | `gpus.gpu<N>` | Per-GPU: model, PCIe gen/width, BDF, BAR1 size, and measured bandwidths (see below) |
 | `host_ram` | Host DRAM memcpy bandwidth: same-NUMA and cross-NUMA (GB/s) |
-| `fio_nvme_kernel` | Per-drive fio sequential READ peak (GB/s), at the best block size |
+| `fio_nvme_kernel` | fio over the kernel driver: `ioengine`, and peak sequential `read_gbps` / `write_gbps` per drive count (`1_drive`, `2_drive`, `4_drive`, ...), best over block size and QD |
 | `cpu_features` | CPU vendor, AVX-512/AVX2 support, XXH3 hash throughput tier |
 | `topology` | Per-GPU: which NUMA node it sits on, which NVMe drives share that node |
 | `ceilings` | Derived end-to-end ceilings (see "How ceilings are derived" below) |
@@ -112,8 +112,9 @@ number looks wrong. Key files:
 | `cuda_bw_test_numa<N>.txt` | Full H2D/D2H bandwidth table, pinned to NUMA node N |
 | `cuda_d2d_test.txt` | Full D2D bandwidth table |
 | `memcpy_bench.txt` | Host RAM memcpy benchmark output |
-| `fio_<dev>_read_<bs>.json` | fio JSON output for each drive × block size |
-| `fio_results.csv` | Consolidated fio results: `device,rw,bs,gbps,iops,lat_us` |
+| `fio_<rw>_d<N>_o<bytes>_q<QD>.json` | fio JSON for each point of the matrix (N drives at once, aggregated) |
+| `fio_results.csv` | Consolidated fio results: `rw,drives,bs_bytes,qd,gbps,iops,lat_us` |
+| `fio_engine.txt` | fio ioengine used (io_uring preferred, then libaio, psync) |
 | `inspect-<dev>.json` | `inspect-nvme.py` output (identify, write cache, latency) |
 | `nvidia-smi-q.txt` | Full `nvidia-smi -q` (BAR1 sizes, ECC state, clocks) |
 | `drive-numa.csv` | NVMe BDF → NUMA node mapping |

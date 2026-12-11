@@ -161,13 +161,16 @@ store_flags=()
 podman() { command podman "${store_flags[@]}" "$@"; }
 
 # ── Preflight: GPU prerequisite ──
-if [[ ! -f /etc/cdi/nvidia.yaml ]]; then
+# podman reads CDI specs from both /etc/cdi and /var/run/cdi. Since
+# nvidia-container-toolkit 1.18 its nvidia-cdi-refresh service writes
+# /var/run/cdi/nvidia.yaml itself, so a host can be set up with no /etc/cdi file.
+if [[ ! -f /etc/cdi/nvidia.yaml && ! -f /var/run/cdi/nvidia.yaml ]]; then
     cat >&2 <<EOF
-error: no CDI spec at /etc/cdi/nvidia.yaml — the NVIDIA container runtime is not
-       set up, so podman cannot pass a GPU into the container (vLLM needs one).
-       Run the one-time host setup first:
+error: no NVIDIA CDI spec in /etc/cdi or /var/run/cdi — the NVIDIA container
+       runtime is not set up, so podman cannot pass a GPU into the container
+       (vLLM needs one). Run the GPU part of the one-time host setup first:
 
-         sudo ./certus-shmq-connector/setup-host.sh
+         sudo SKIP_DRIVES=1 ./certus-shmq-connector/setup-host.sh
 EOF
     exit 1
 fi

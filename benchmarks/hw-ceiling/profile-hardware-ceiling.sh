@@ -47,14 +47,18 @@
 #   --tag TAG        Embed TAG in the output filenames so they correlate with a bench
 #                    sweep run (e.g. --tag 3-drive -> hardware_profile_3-drive_2024-10-28.yaml).
 #   --fio-runtime N  Seconds per fio run (default 5).
+#   --fio-engine E   fio ioengine (io_uring, libaio, psync). Default: the first of
+#                    io_uring, libaio, psync that works on this host.
 #   --detect-only    Only Steps 1-3 (platform detect + cpu features + nvme inspect). No benches.
 #   --skip-build     Do not attempt to compile the CUDA/C benches.
 #   --total-bytes N  nvme-bar1-bench total bytes per drive (default 2147483648 = 2GiB).
 #   -h, --help       This help.
 #
 # fio note: Path F runs fio over the KERNEL driver (the block node derived from
-# the BDF), so it needs NO vfio rebind and is read-only unless --fio-write. The
-# SPDK paths need the drives on vfio-pci and only run with --spdk.
+# the BDF), so it needs NO vfio rebind and is read-only unless --fio-write. It
+# runs the same matrix as spdk_nvme_perf (1/2/4/... drives at once, 4K-8M, QD
+# 16/32) so the kernel and SPDK ceilings compare point for point. The SPDK paths
+# need the drives on vfio-pci and only run with --spdk.
 #
 # Run from the repo root (it resolves paths relative to the repo).
 
@@ -71,6 +75,7 @@ SKIP_BUILD=0
 TOTAL_BYTES=2147483648
 FIO_WRITE=0          # fio sequential WRITE is destructive to raw devices — opt-in only
 FIO_RUNTIME=5        # seconds per fio run
+FIO_ENGINE=""        # --fio-engine; empty = first working of io_uring, libaio, psync
 TAG=""               # --tag: embed in output filenames for sweep correlation
 
 while [[ $# -gt 0 ]]; do
@@ -82,6 +87,7 @@ while [[ $# -gt 0 ]]; do
     --total-bytes)  TOTAL_BYTES="$2"; shift 2 ;;
     --fio-write)    FIO_WRITE=1; shift ;;   # DESTROYS raw-device data on named drives
     --fio-runtime)  FIO_RUNTIME="$2"; shift 2 ;;
+    --fio-engine)   FIO_ENGINE="$2"; shift 2 ;;
     --tag)          TAG="$2"; shift 2 ;;
     -h|--help)      sed -n '2,62p' "$0"; exit 0 ;;
     -*)             echo "unknown option: $1" >&2; exit 2 ;;
@@ -104,6 +110,13 @@ bdf_blockdev() {     # $1 = full BDF -> echoes /dev/nvmeXnY (first namespace) or
   [[ -z "$blk" ]] && blk="$(ls -d "$cdir"/nvme*c*n* 2>/dev/null | head -1)"
   [[ -n "$blk" ]] && echo "/dev/$(basename "$blk")"
 }
+# True if a block device, or any partition on it, is mounted or used by a stacked
+# device (md, dm, lvm, crypt). lsblk lists the whole tree under the disk.
+blockdev_busy() {    # $1 = /dev/nvmeXnY
+  lsblk -nro MOUNTPOINTS "$1" 2>/dev/null | grep -q . && return 0
+  lsblk -nro TYPE "$1" 2>/dev/null | grep -qvE '^(disk|part)$' && return 0
+  return 1
+}
 NVME_N=${#NVME_BDFS[@]}
 for (( i=0; i<NVME_N; i++ )); do
   [[ -z "${NVME_BDFS[$i]:-}" ]] && continue
@@ -123,6 +136,11 @@ for (( i=0; i<NVME_N; i++ )); do
   fi
   NVME_BDFS[$i]="$bdf"
   NVME_DEV_OF[$i]="$(bdf_blockdev "$bdf")"   # "" if currently bound to vfio-pci
+  if [[ -n "${NVME_DEV_OF[$i]}" ]] && blockdev_busy "${NVME_DEV_OF[$i]}"; then
+    echo "error: --nvme ${bdf} (${NVME_DEV_OF[$i]}) is mounted or held by md/dm/lvm — refusing it." >&2
+    echo "       lsblk ${NVME_DEV_OF[$i]}:" >&2; lsblk "${NVME_DEV_OF[$i]}" >&2
+    exit 2
+  fi
 done
 
 # Privilege prefix: empty when already root (e.g. inside the container) or when
@@ -154,6 +172,9 @@ YAML="$OUTDIR/hardware_profile_${TAG_SLUG}${DATE}.yaml"
 RAW="$OUTDIR/raw-${TAG_SLUG}${DATE}"        # captured stdout from each tool, for audit
 mkdir -p "$RAW"
 
+# The CUDA/C bench sources and Makefile live next to this script. Resolve that
+# directory before the cd below so the build works wherever the script sits.
+BENCH_SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 cd "$REPO_ROOT" || { echo "cannot cd to repo root" >&2; exit 1; }
 
@@ -182,6 +203,43 @@ SPDK_SETUP="$(first_of deps/spdk/scripts/setup.sh deps/spdk-build/../scripts/set
 BAR1_BENCH="$(first_of target/release/nvme-bar1-bench 2>/dev/null)"
 GDSIO="$(command -v gdsio 2>/dev/null || first_of /usr/local/cuda*/gds/tools/gdsio 2>/dev/null)"
 GDRCOPY_BW="$(command -v gdrcopy_copybw 2>/dev/null || first_of /usr/local/gdrcopy*/bin/gdrcopy_copybw 2>/dev/null)"
+# GDRCopy as committed in this repo: libgdrapi.so.2, the gdrdrv module and the
+# test binaries, built for the bench hosts' kernel. Nothing installs them on the
+# loader path, so nvme-bar1-bench and gdrcopy_copybw need GDR_LIBDIR.
+GDR_DIR="${REPO_ROOT}/kernel/modules/gdrcopy"
+GDR_LIBDIR=""
+[[ -e "${GDR_DIR}/src/libgdrapi.so.2" ]] && GDR_LIBDIR="${GDR_DIR}/src"
+[[ -z "$GDRCOPY_BW" ]] && GDRCOPY_BW="$(first_of "${GDR_DIR}/tests/gdrcopy_copybw" 2>/dev/null)"
+GDR_LD_PATH="${GDR_LIBDIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+
+# libgdrapi opens /dev/gdrdrv, created by the gdrdrv kernel module. If it is
+# absent, load the repo's module once, but only when it was built for the
+# running kernel; otherwise say how to rebuild it.
+GDRDRV_STATE=""   # "" = not tried, "ok", or "fail"
+ensure_gdrdrv() {
+  if [[ -n "$GDRDRV_STATE" ]]; then [[ "$GDRDRV_STATE" == ok ]]; return; fi
+  GDRDRV_STATE=fail
+  if [[ -e /dev/gdrdrv ]]; then GDRDRV_STATE=ok; return 0; fi
+  local ko="${GDR_DIR}/src/gdrdrv/gdrdrv.ko" vm major
+  if [[ ! -f "$ko" ]]; then
+    warn "gdrdrv not loaded and ${ko} not built (make -C ${GDR_DIR} driver)"; return 1
+  fi
+  vm="$(modinfo -F vermagic "$ko" 2>/dev/null | awk '{print $1}')"
+  if [[ "$vm" != "$(uname -r)" ]]; then
+    warn "gdrdrv.ko is built for kernel ${vm:-?} but $(uname -r) is running; rebuild it (make -C ${GDR_DIR} driver)"
+    return 1
+  fi
+  log "loading gdrdrv from ${ko}"
+  if ! grep -qw gdrdrv /proc/devices; then
+    $SUDO insmod "$ko" dbg_enabled=0 info_enabled=0 use_persistent_mapping=1 \
+      || { warn "insmod gdrdrv failed (see dmesg)"; return 1; }
+  fi
+  major="$(awk '$2=="gdrdrv"{print $1}' /proc/devices)"
+  [[ -n "$major" ]] || { warn "gdrdrv loaded but has no /proc/devices entry"; return 1; }
+  $SUDO mknod /dev/gdrdrv c "$major" 0 && $SUDO chmod a+rw /dev/gdrdrv \
+    || { warn "could not create /dev/gdrdrv"; return 1; }
+  GDRDRV_STATE=ok
+}
 FIO="$(command -v fio 2>/dev/null)"
 
 # NVMe paths run only against explicitly named devices.
@@ -447,11 +505,11 @@ fi
 # ===========================================================================
 if [[ "$DETECT_ONLY" != 1 && "$SKIP_BUILD" == 0 ]]; then
   if [[ -n "$NVCC" ]]; then
-    log "Building tools/hw-ceiling benches (nvcc=$NVCC)"
-    make -C tools/hw-ceiling OUTDIR=/tmp NVCC="$NVCC" > "$RAW/build.txt" 2>&1 || warn "make failed (see raw/build.txt)"
+    log "Building $BENCH_SRC_DIR benches (nvcc=$NVCC)"
+    make -C "$BENCH_SRC_DIR" OUTDIR=/tmp NVCC="$NVCC" > "$RAW/build.txt" 2>&1 || warn "make failed (see raw/build.txt)"
   else
     warn "nvcc not found — CUDA benches (Paths 3,4) cannot be built; memcpy still can"
-    make -C tools/hw-ceiling OUTDIR=/tmp /tmp/memcpy_bench >> "$RAW/build.txt" 2>&1 || warn "memcpy build failed"
+    make -C "$BENCH_SRC_DIR" OUTDIR=/tmp /tmp/memcpy_bench >> "$RAW/build.txt" 2>&1 || warn "memcpy build failed"
   fi
 fi
 
@@ -506,10 +564,12 @@ run_bench /tmp/cuda_d2d_test "6. GPU D2D — cudaMemcpyDeviceToDevice (Path 4)" 
 # PATH 5 — GDRCopy CPU<->BAR1 (diagnostic)
 # ===========================================================================
 md "## 7. GDRCopy CPU<->BAR1 (Path 5)"; md ""
-if [[ -n "$GDRCOPY_BW" ]]; then
+if [[ -n "$GDRCOPY_BW" ]] && ensure_gdrdrv; then
   log "Running gdrcopy_copybw"
-  "$GDRCOPY_BW" > "$RAW/gdrcopy.txt" 2>&1 || warn "gdrcopy_copybw failed"
+  LD_LIBRARY_PATH="$GDR_LD_PATH" "$GDRCOPY_BW" > "$RAW/gdrcopy.txt" 2>&1 || warn "gdrcopy_copybw failed"
   md '```'; cat "$RAW/gdrcopy.txt" >> "$MD"; md '```'
+elif [[ -n "$GDRCOPY_BW" ]]; then
+  md "_gdrdrv is not available (see the run's warnings) — gdrcopy_copybw skipped._"
 else
   md "_gdrcopy_copybw not found — skipped. Build from kernel/modules/gdrcopy/tests if needed._"
 fi
@@ -530,24 +590,36 @@ elif [[ ${#FIO_DEVS[@]} -eq 0 ]]; then
   md "_Named BDFs have no kernel block node (bound to vfio-pci?) — fio path skipped._"
 elif [[ -z "$FIO" ]]; then
   md "_fio not found — skipped._"
-else
+fi
+FIO_ENG=""
+if [[ "$HAVE_NVME" == 1 && ${#FIO_DEVS[@]} -gt 0 && -n "$FIO" ]]; then
   # Pick an ioengine that actually WORKS here, by test-running a 1-op probe — not
   # by --enghelp, which lists engines that fail at runtime (libaio may be a missing
   # plugin; io_uring may be disabled via kernel.io_uring_disabled on hardened hosts).
-  # Prefer async (libaio/io_uring) for true QD>1; fall back to psync, which needs no
-  # plugin or special syscall and still gives the sequential bandwidth ceiling.
+  # io_uring first: it is what certus's kernel block backend uses, so its ceiling
+  # is the one that backend is measured against. psync is the last resort (no real
+  # queue depth, but still the sequential bandwidth ceiling).
   probe_eng() {
     $SUDO "$FIO" --name=probe --ioengine="$1" --filename=/dev/null --rw=read \
          --bs=4k --size=4k --loops=1 >/dev/null 2>&1
   }
-  FIO_ENG=""
-  for cand in libaio io_uring psync; do
-    if probe_eng "$cand"; then FIO_ENG="$cand"; break; fi
-  done
-  FIO_ENG="${FIO_ENG:-psync}"
-  [[ "$FIO_ENG" == psync ]] && FIO_QD=1 || FIO_QD=32   # psync has no real queue depth
-  log "fio ioengine: $FIO_ENG (iodepth $FIO_QD)"
-  md "fio ioengine: \`$FIO_ENG\` (iodepth $FIO_QD)"; md ""
+  if [[ -n "$FIO_ENGINE" ]]; then
+    probe_eng "$FIO_ENGINE" && FIO_ENG="$FIO_ENGINE"
+  else
+    for cand in io_uring libaio psync; do
+      if probe_eng "$cand"; then FIO_ENG="$cand"; break; fi
+    done
+  fi
+  if [[ -z "$FIO_ENG" ]]; then
+    warn "fio ioengine '${FIO_ENGINE:-any}' does not work here (io_uring disabled? see kernel.io_uring_disabled) — fio path skipped"
+    md "_fio ioengine \`${FIO_ENGINE:-any}\` does not work on this host — fio path skipped._"
+  fi
+fi
+if [[ -n "$FIO_ENG" ]]; then
+  if [[ "$FIO_ENG" == psync ]]; then FIO_QDS=(1); else FIO_QDS=(16 32); fi
+  echo "$FIO_ENG" > "$RAW/fio_engine.txt"
+  log "fio ioengine: $FIO_ENG (iodepth ${FIO_QDS[*]})"
+  md "fio ioengine: \`$FIO_ENG\` (iodepth ${FIO_QDS[*]})"; md ""
   # Workloads: read always; write only on explicit opt-in.
   FIO_RW=(read)
   [[ "$FIO_WRITE" == 1 ]] && FIO_RW+=(write)
@@ -556,44 +628,59 @@ else
     md ""
     warn "fio WRITE enabled (--fio-write): this overwrites raw data on ${FIO_DEVS[*]}"
   fi
-  md "Devices: \`${FIO_DEVS[*]}\`  |  block sizes: 4k 64k 128k 1M  |  QD ${FIO_QD}  |  ${FIO_RUNTIME}s each"
+  # Same rungs and sizes as the spdk_nvme_perf matrix below.
+  FIO_SIZES=(4096 16384 65536 131072 262144 524288 1048576 2097152 4194304 8388608)
+  FIO_COUNTS=(1)
+  [[ ${#FIO_DEVS[@]} -ge 2 ]] && FIO_COUNTS+=(2)
+  [[ ${#FIO_DEVS[@]} -ge 4 ]] && FIO_COUNTS+=(4)
+  [[ ${#FIO_DEVS[@]} -ge 6 ]] && FIO_COUNTS+=(6)
+  [[ ${#FIO_DEVS[@]} -gt 6 ]] && FIO_COUNTS+=(${#FIO_DEVS[@]})
+  md "Devices: \`${FIO_DEVS[*]}\`  |  ${FIO_RUNTIME}s per point. A multi-drive point is one fio run with one job per drive, reported as their aggregate (\`--group_reporting\`)."
   md ""
-  md "| device | rw | block | GB/s | IOPS | avg lat us |"
-  md "|--------|----|------:|-----:|-----:|-----------:|"
-  for dev in "${FIO_DEVS[@]}"; do
-    for rw in "${FIO_RW[@]}"; do
-      for bs in 4k 64k 128k 1M; do
-        tag="fio_$(basename "$dev")_${rw}_${bs}"
-        # --direct=1 bypasses page cache (raw device ceiling); JSON for clean parse.
-        if $SUDO "$FIO" --name="$tag" --filename="$dev" --rw="$rw" --bs="$bs" \
-              --direct=1 --ioengine="$FIO_ENG" --iodepth="$FIO_QD" --runtime="$FIO_RUNTIME" \
-              --time_based --output-format=json > "$RAW/${tag}.json" 2>"$RAW/${tag}.err"; then
-          # Parse one job's read or write block from fio JSON (stdlib only). fio may
-          # print non-JSON warnings (e.g. "cache invalidation ... Permission denied")
-          # before the JSON, so start parsing at the first '{'.
-          read -r gbps iops lat < <(python3 - "$RAW/${tag}.json" "$rw" <<'PY'
+  for rw in "${FIO_RW[@]}"; do
+    md "### Path F: NVMe sequential ${rw} (fio ${FIO_ENG}, kernel driver)"
+    md ""
+    md "| drives | block | QD | GB/s | IOPS | avg lat us |"
+    md "|-------:|------:|---:|-----:|-----:|-----------:|"
+    for nd in "${FIO_COUNTS[@]}"; do
+      jobs=(); for ((i=0;i<nd;i++)); do jobs+=( --name="d${i}" --filename="${FIO_DEVS[$i]}" ); done
+      for o in "${FIO_SIZES[@]}"; do
+        for qd in "${FIO_QDS[@]}"; do
+          tag="fio_${rw}_d${nd}_o${o}_q${qd}"
+          # Options before the first --name are global (apply to every job).
+          # --direct=1 bypasses page cache (raw device ceiling); JSON for clean parse.
+          if $SUDO "$FIO" --rw="$rw" --bs="$o" --direct=1 --ioengine="$FIO_ENG" \
+                --iodepth="$qd" --runtime="$FIO_RUNTIME" --time_based --group_reporting \
+                --output-format=json "${jobs[@]}" > "$RAW/${tag}.json" 2>"$RAW/${tag}.err"; then
+            # Parse the aggregate read or write block from fio JSON (stdlib only).
+            # fio may print non-JSON warnings (e.g. "cache invalidation ...
+            # Permission denied") before the JSON, so start parsing at the first '{'.
+            read -r gbps iops lat < <(python3 - "$RAW/${tag}.json" "$rw" <<'FIOJSON'
 import json,sys
 try:
     txt=open(sys.argv[1]).read()
     i=txt.find("{")
     d=json.loads(txt[i:]) if i>=0 else {}
-    j=d["jobs"][0][sys.argv[2]]
+    j=d["jobs"][0][sys.argv[2]]                  # group_reporting: one aggregate job
     bw_kibps=j.get("bw",0)                       # fio reports bw in KiB/s
     gbps=bw_kibps*1024/1e9                        # -> decimal GB/s
     lat=j.get("lat_ns",{}).get("mean",0)/1000.0   # ns -> us
     print(f"{gbps:.2f} {int(j.get('iops',0))} {lat:.1f}")
 except Exception:
     print("? ? ?")
-PY
+FIOJSON
 )
-          md "| $(basename "$dev") | $rw | $bs | ${gbps} | ${iops} | ${lat} |"
-          echo "$(basename "$dev"),${rw},${bs},${gbps},${iops},${lat}" >> "$RAW/fio_results.csv"
-        else
-          md "| $(basename "$dev") | $rw | $bs | FAIL | - | - |"
-          warn "fio $tag failed (see raw/${tag}.err)"
-        fi
+            md "| $nd | $o | $qd | ${gbps} | ${iops} | ${lat} |"
+            # sidecar for the YAML emitter: rw,drives,size,qd,gbps,iops,lat
+            echo "${rw},${nd},${o},${qd},${gbps},${iops},${lat}" >> "$RAW/fio_results.csv"
+          else
+            md "| $nd | $o | $qd | FAIL | - | - |"
+            warn "fio $tag failed (see raw/${tag}.err)"
+          fi
+        done
       done
     done
+    md ""
   done
 fi
 md ""
@@ -628,10 +715,41 @@ else
   md "Bound via: ${SPDK_SETUP:-<not found>} (PCI_ALLOWED=${BDFS[*]})"
   md '```'; cat "$RAW/spdk-setup.txt" 2>/dev/null >> "$MD"; md '```'
   md ""
+
+  # Verify the binding. setup.sh skips any drive with on-disk metadata (a
+  # partition table, fs signature, ...), and a certus --format leaves its own
+  # GPT, so a drive used by certus-iouring is always skipped. Those drives were
+  # named explicitly with --spdk (documented as destructive) and the parse-time
+  # guard already refused mounted/held ones; re-check, then bind directly.
+  SPDK_BOUND=1
+  for bdf in "${BDFS[@]}"; do
+    drv="$(basename "$(readlink "/sys/bus/pci/devices/${bdf}/driver" 2>/dev/null)" 2>/dev/null)"
+    [[ "$drv" == "vfio-pci" ]] && continue
+    blk="$(bdf_blockdev "$bdf")"
+    if [[ -n "$blk" ]] && blockdev_busy "$blk"; then
+      warn "${bdf} (${blk}) is mounted or held — not binding it to vfio-pci"
+      SPDK_BOUND=0; continue
+    fi
+    log "${bdf}: setup.sh did not bind it (on-disk metadata on ${blk:-?}); binding to vfio-pci directly"
+    $SUDO modprobe vfio-pci 2>/dev/null || true
+    [[ -n "$drv" ]] && echo "$bdf" | $SUDO tee "/sys/bus/pci/devices/${bdf}/driver/unbind" >/dev/null
+    echo vfio-pci | $SUDO tee "/sys/bus/pci/devices/${bdf}/driver_override" >/dev/null
+    echo "$bdf" | $SUDO tee /sys/bus/pci/drivers_probe >/dev/null
+    echo "" | $SUDO tee "/sys/bus/pci/devices/${bdf}/driver_override" >/dev/null
+    drv="$(basename "$(readlink "/sys/bus/pci/devices/${bdf}/driver" 2>/dev/null)" 2>/dev/null)"
+    if [[ "$drv" != "vfio-pci" ]]; then
+      warn "${bdf}: still on '${drv:-none}' after direct bind"
+      SPDK_BOUND=0
+    fi
+  done
+  if [[ "$SPDK_BOUND" != 1 ]]; then
+    warn "not every named drive is on vfio-pci — skipping the SPDK paths (see raw/spdk-setup.txt)"
+    md "_Not every named drive reached vfio-pci (see raw/spdk-setup.txt) — SPDK paths skipped._"; md ""
+  fi
   log "NVMe BDFs (named only): ${BDFS[*]:-none}"
 
   # ---- Path 1 & 2: spdk_nvme_perf read/write matrices ----
-  if [[ -n "$SPDK_PERF" && ${#BDFS[@]} -gt 0 ]]; then
+  if [[ -n "$SPDK_PERF" && ${#BDFS[@]} -gt 0 && "$SPDK_BOUND" == 1 ]]; then
     SIZES=(4096 16384 65536 131072 262144 524288 1048576 2097152 4194304 8388608)
     # Drive-count rungs capped at what's present.
     COUNTS=(1)
@@ -679,7 +797,7 @@ else
   # and GPU 1 (if present). Drive counts capped at the named-device count.
   md "### Path 9: NVMe DMA -> BAR1 microbench (nvme-bar1-bench)"
   md ""
-  if [[ -n "$BAR1_BENCH" ]]; then
+  if [[ -n "$BAR1_BENCH" && "$SPDK_BOUND" == 1 ]] && ensure_gdrdrv; then
     NGPU="$( (have nvidia-smi && nvidia-smi -L | wc -l) 2>/dev/null || echo 0)"
     # GPUs to test: 0, and 1 if present (skill's topology-best second pairing).
     GPUS=(0); [[ "$NGPU" -ge 2 ]] && GPUS+=(1)
@@ -688,11 +806,16 @@ else
     [[ ${#BDFS[@]} -gt 1 && ${#BDFS[@]} -lt 4 ]] && ND_LIST+=(${#BDFS[@]})
 
     bar1_run() {  # $1=gpu $2=nd $3=numa_mode(local|cross) $4=numa_node_to_pin
-      local g="$1" nd="$2" mode="$3" node="$4" tag="bar1_g${g}_d${nd}_${mode}"
+      # Separate statements: `local` expands every word before assigning any, so
+      # a tag built on the same line would read the outer loop's g/nd and an
+      # unset mode (fatal under set -u).
+      local g="$1" nd="$2" mode="$3" node="$4"
+      local tag="bar1_g${g}_d${nd}_${mode}"
       local pfx=""
       if have numactl && [[ -n "$node" ]]; then pfx="numactl --cpunodebind=${node} --membind=${node}"; fi
       log "nvme-bar1-bench gpu=$g drives=$nd $mode (numa node ${node:-default})"
-      if $SUDO $pfx "$BAR1_BENCH" --drive-count "$nd" --gpu "$g" \
+      # sudo drops LD_LIBRARY_PATH, so pass it through env.
+      if $SUDO env "LD_LIBRARY_PATH=${GDR_LD_PATH}" $pfx "$BAR1_BENCH" --drive-count "$nd" --gpu "$g" \
            --chunk-size 131072 --total-bytes "$TOTAL_BYTES" --queue-depth 32 --iterations 3 \
            > "$RAW/${tag}.txt" 2>&1; then
         md "#### GPU ${g}, ${nd} drive(s), ${mode}-NUMA (pinned node ${node:-default})"
@@ -723,7 +846,13 @@ else
       fi
     done
   else
-    md "_nvme-bar1-bench not built — \`cargo build --release -p nvme-bar1-bench\`. Skipped._"
+    if [[ -z "$BAR1_BENCH" ]]; then
+      md "_nvme-bar1-bench not built — \`cargo build --release -p nvme-bar1-bench\`. Skipped._"
+    elif [[ "$SPDK_BOUND" != 1 ]]; then
+      md "_Skipped: not every named drive is on vfio-pci._"
+    else
+      md "_Skipped: gdrdrv is not available (see the run's warnings)._"
+    fi
   fi
   md ""
 
@@ -904,26 +1033,32 @@ out.append(f"  same_numa_gbps: {same if same is not None else 'null'}")
 out.append(f"  cross_numa_gbps: {cross if cross is not None else 'null'}")
 out.append("")
 
-# --- fio kernel-driver NVMe (Path F): peak GB/s per device per rw ---
+# --- fio kernel-driver NVMe (Path F): peak GB/s per drive count per rw ---
 fcsv=os.path.join(raw,"fio_results.csv")
-if os.path.exists(fcsv):
-    # dev,rw,bs,gbps,iops,lat  -> peak gbps per (dev,rw)
+def fio_peaks():
+    # rw,drives,size,qd,gbps,iops,lat -> {(rw,drives): peak gbps over size and QD}
     peak={}
+    if not os.path.exists(fcsv): return peak
     for ln in open(fcsv):
         f=ln.strip().split(",")
-        if len(f)>=4:
-            try: g=float(f[3])
+        if len(f)>=5:
+            try: k=(f[0],int(f[1])); g=float(f[4])
             except ValueError: continue
-            peak[(f[0],f[1])]=max(peak.get((f[0],f[1]),0.0),g)
-    if peak:
-        out.append("fio_nvme_kernel:")
-        devs=sorted({d for (d,_) in peak})
-        for d in devs:
-            out.append(f"  {d}:")
-            for rw in ("read","write"):
-                if (d,rw) in peak:
-                    out.append(f"    peak_{rw}_gbps: {peak[(d,rw)]:.2f}")
-        out.append("")
+            peak[k]=max(peak.get(k,0.0),g)
+    return peak
+fpk=fio_peaks()
+if fpk:
+    eng_f=os.path.join(raw,"fio_engine.txt")
+    eng=open(eng_f).read().strip() if os.path.exists(eng_f) else "unknown"
+    out.append("fio_nvme_kernel:")
+    out.append(f"  ioengine: {eng}")
+    for rw in ("read","write"):
+        ds=sorted(d for (r,d) in fpk if r==rw)
+        if ds:
+            out.append(f"  {rw}_gbps:")
+            for d in ds:
+                out.append(f"    {d}_drive: {fpk[(rw,d)]:.2f}")
+    out.append("")
 
 # --- cpu_features from check-amd-proc-features.py text ---
 cf=os.path.join(raw,"cpu-features.txt")
@@ -1065,25 +1200,13 @@ def nvme_best(workload,d):
                 if int(f[1])==d and int(f[3])==32: xs.append(float(f[4]))
             except ValueError: pass
     return max(xs) if xs else None
-def fio_peak_read():
-    # Best single-device fio READ GB/s (1-drive ceiling) from fio_results.csv.
-    if not os.path.exists(fcsv): return None
-    xs=[]
-    for ln in open(fcsv):
-        f=ln.strip().split(",")
-        if len(f)>=4 and f[1]=="read":
-            try: xs.append(float(f[3]))
-            except ValueError: pass
-    return max(xs) if xs else None
-# NVMe read ceiling at a drive count: prefer SPDK (true multi-drive aggregate);
-# else fall back to the fio single-device read peak (valid only for the 1-drive
-# rung — fio here benches one device, so no aggregate claim beyond that).
+# NVMe read ceiling at a drive count: prefer SPDK; else fall back to the fio
+# kernel-driver aggregate at the same drive count.
 def nvme_read_ceiling(d):
     nv=nvme_best("read",d)
     if nv is not None: return (nv,"spdk")
-    if d==1:
-        fp=fio_peak_read()
-        if fp is not None: return (fp,"fio")
+    fp=fpk.get(("read",d))
+    if fp is not None: return (fp,"fio")
     return (None,None)
 cl=["ceilings:"]
 if h2d_peak_g0: cl.append(f"  warm_gpu0_peak_gbps: {h2d_peak_g0}")
@@ -1175,7 +1298,7 @@ if md_path:
         any_nvme=True
         cap=min(nv,h2d_peak_g0) if h2d_peak_g0 else nv
         if h2d_peak_g0 and h2d_peak_g0<nv: bound="H2D PCIe"
-        else: bound=("NVMe (fio, 1 dev)" if src=="fio" else "NVMe aggregate")
+        else: bound=("NVMe aggregate (fio, kernel)" if src=="fio" else "NVMe aggregate (SPDK)")
         m.append(f"| {d} | {fmt(cap)} | {bound} |")
     if not any_nvme: m.append("| _(no NVMe data — run with --nvme, or --spdk)_ | | |")
     m.append("")

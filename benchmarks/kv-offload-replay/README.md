@@ -335,6 +335,34 @@ time benchmarks/kv-offload-replay/profile_all.sh \
     --build
 ```
 
+### Running Certus on io_uring (`certus-iouring`)
+
+`certus-iouring` runs the same Certus stack and shmq client as `certus-spdk`, but
+the server is the `full-kernel-block` build: the drive group stays on the kernel
+`nvme` driver and the extent tier does io_uring on the raw block devices (SPDK only
+provides the hugepage DMA pool). It is opt-in, so it runs only when named in
+`--only`:
+
+```bash
+scripts/build-certus-kernel-block.sh          # builds target/release/certus-server-yaml
+sudo sysctl kernel.io_uring_disabled=0        # if the host disables io_uring (RHEL 9 default: 2)
+benchmarks/kv-offload-replay/profile_all.sh \
+    --device-pci 0000:61:00.0 --device-pci 0000:62:00.0 \
+    --device-pci 0000:63:00.0 --device-pci 0000:64:00.0 \
+    --only certus-iouring --max-rounds 12
+```
+
+The phase calls `tools/configure-bench.sh certus-kernel`: the same hugepages and
+memory cap as `certus`, but the drives are bound to `nvme` and any md array on
+them is stopped. The script then resolves each `--device-pci` to its block node and
+passes `--device-path`. It skips, without formatting anything, if a drive is
+mounted or held by md/dm, if io_uring is disabled, or if the binary is not a
+`full-kernel-block` build. `certus-spdk` likewise refuses a `full-kernel-block`
+binary. Both builds write `target/release/certus-server-yaml`, so to run both
+variants in one pass, build one elsewhere and point `--iouring-server-bin` at it.
+Results land in `result-certus-iouring.json`, `certus-iouring.log` and
+`server-certus-iouring.log`.
+
 ### Parameters used above
 
 | Flag | Meaning |
