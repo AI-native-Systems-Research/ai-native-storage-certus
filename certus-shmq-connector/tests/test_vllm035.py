@@ -112,6 +112,56 @@ def test_an_empty_commit_releases_nothing_and_sends_nothing(v035):
     assert ring.calls == []
 
 
+# ── option 4: the request's whole prefix, as 0.30's touch ──
+
+
+class _ReqContext:
+    """0.35's ReqContext as the scheduler's subclass answers get_prefix_keys:
+    every chunk key of the request so far, in order."""
+
+    def __init__(self, keys):
+        self.req_id = "r1"
+        self._keys = list(keys)
+
+    def get_prefix_keys(self, end_token):
+        assert end_token is None
+        return list(self._keys)
+
+
+def test_commit_hits_also_refreshes_the_gpu_served_prefix(v035, monkeypatch):
+    # 0.30 touched every key of the request; 0.35 commits only the keys a load
+    # reads, so the prefix the GPU serves is added to the same TouchCheck.
+    monkeypatch.delenv("CERTUS_LOOKUP_CACHE_TTL_US", raising=False)
+    ring = FakeRing()
+    mgr = ShmqCertusOffloadingManager(ring, block_size_bytes=4096)
+    prefix, loaded = [_key(30), _key(31)], [_key(32), _key(33)]
+    for k in loaded:
+        ring.exists[_u64(mgr, k)] = True
+    ctx = _ReqContext(prefix + loaded)
+    # The prefix is not in certus at all here: only the committed keys decide.
+    assert mgr.commit_hits(loaded, ctx) == {k: _source() for k in loaded}
+    assert _calls_of(ring, "touch") == [([_u64(mgr, k) for k in loaded + prefix], False)]
+
+
+def test_prepare_store_refreshes_the_requests_other_keys(v035):
+    # As 0.30's _build_store_jobs touched the request's keys on every storing step.
+    ring = FakeRing()
+    mgr = ShmqCertusOffloadingManager(ring, block_size_bytes=4096)
+    prefix, new = [_key(40), _key(41)], [_key(42)]
+    mgr.prepare_store(new, _ReqContext(prefix + new), trigger="ON_COMPUTE")
+    names = [n for n, _ in ring.calls]
+    assert _calls_of(ring, "touch") == [([_u64(mgr, k) for k in prefix], False)]
+    assert names.index("touch") < names.index("reserve")
+
+
+def test_without_prefix_keys_nothing_extra_is_sent(v035):
+    # Older contexts (and None) have no get_prefix_keys: no refresh is added.
+    ring = FakeRing()
+    mgr = ShmqCertusOffloadingManager(ring, block_size_bytes=4096)
+    mgr.prepare_store([_key(50)], object(), trigger="ON_COMPUTE")
+    assert _calls_of(ring, "touch") == []
+
+
 # ── on_step_end ──
 
 

@@ -645,13 +645,16 @@ class ShmqCertusOffloadingManager(OffloadingManager):
         """Commit to reading ``keys`` after their lookups (vLLM 0.35+).
 
         vLLM 0.35's scheduler calls this where 0.21-0.30 called ``touch``: after
-        the prefix lookups, for the keys it will load. So it sends the same
-        TouchCheck, which refreshes the keys' LRU position in both of the
-        server's pools (dispatch map and memory tier) as a load does, and fills
-        the kept lookup answers. A plain Check (``lookup``) refreshes only the
-        dispatch map; since 0.33 nothing else refreshed keys served from certus.
+        the prefix lookups. Its ``keys`` are only those the load will read, which
+        the load itself refreshes; 0.30 touched every key of the request,
+        including the prefix the GPU cache serves. So one TouchCheck covers
+        ``keys`` and the rest of the request's keys (``_request_keys``),
+        refreshing their LRU position in both of the server's pools (dispatch map
+        and memory tier) as 0.30's touch did, and fills the kept lookup answers.
+        Without it, a prefix the GPU keeps serving is never refreshed in certus
+        and ages out of its DRAM tier while in use.
 
-        The reply carries each key's residency. A key no longer resident on
+        The reply carries each key's residency; only ``keys``' decides. A key no longer resident on
         every TP shard (evicted since its lookup) makes the set uncommittable:
         returning None makes vLLM recompute the request instead of reaching a
         load whose Pin fails. Certus pins at ``prepare_load``, not here, so an
@@ -662,12 +665,35 @@ class ShmqCertusOffloadingManager(OffloadingManager):
         keys = list(keys)
         if not keys:
             return None
-        if not all(self.touch(keys, req_context)):
+        committed = set(_keys_to_u64s(keys))
+        others = [k for k in self._request_keys(req_context) if _key_to_u64(k) not in committed]
+        resident = self.touch(keys + others, req_context)
+        if not all(resident[:len(keys)]):
             return None
         from .compat import external_hit_source
 
         source = external_hit_source()
         return {k: source for k in keys}
+
+    @staticmethod
+    def _request_keys(req_context) -> list:
+        """Every chunk key of the request so far, in order (vLLM 0.35+:
+        ``ReqContext.get_prefix_keys(None)``, which the scheduler's context
+        enumerates from the request's block hashes, so it includes the prefix the
+        GPU cache serves). Empty on older versions, whose contexts lack it."""
+        get = getattr(req_context, "get_prefix_keys", None)
+        return list(get(None)) if get is not None else []
+
+    def _refresh(self, keys: list) -> None:
+        """TouchCheck ``keys`` on every TP shard for their LRU refresh only; the
+        reply is not kept (a store follows, which may evict)."""
+        int_keys = _keys_to_u64s(keys)
+        if not int_keys:
+            return
+        if self._world_size == 1:
+            self._ring.touch_states(int_keys, promote=False)
+        else:
+            self._ring.touch_states([nk for k in int_keys for nk in self._ns_all(k)], promote=False)
 
     def on_step_end(self, context):
         """Complete the transfers workers finished (vLLM 0.35+).
@@ -794,6 +820,12 @@ class ShmqCertusOffloadingManager(OffloadingManager):
         # The Reserve below may make the server evict other blocks, which kept
         # lookup answers could still report as resident: drop them all.
         self._drop_lookup_cache()
+        # vLLM 0.35+: refresh the request's other keys first, as 0.30's
+        # _build_store_jobs touched them on every storing step, so a prefix the
+        # GPU serves stays fresh in certus while the request runs (see
+        # commit_hits). A no-op on older versions.
+        storing = set(int_keys)
+        self._refresh([k for k in self._request_keys(req_context) if _key_to_u64(k) not in storing])
 
         # Filter out keys already cached (consecutive dedup is vLLM's concern;
         # here we just avoid re-storing existing entries). "Already cached" means
