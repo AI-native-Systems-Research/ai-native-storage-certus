@@ -632,9 +632,89 @@ class ShmqCertusOffloadingManager(OffloadingManager):
             f.phase = "sent"
             self.fetch_counts["sent"] += 1
 
-    def on_schedule_end(self, context=None) -> None:
-        """Once per scheduler step, after scheduling: send the runs gathered."""
+    def on_schedule_end(self, context=None) -> bool:
+        """Once per scheduler step, after scheduling: send the runs gathered.
+
+        Returns False: certus needs no steps of its own (0.35+ reads the result
+        as ``StepResult.pending``; older versions ignore it). The manager holds
+        no commit pins, so ``context.live_plan_req_ids`` releases nothing."""
         self._send_fetches()
+        return False
+
+    def commit_hits(self, keys, req_context=None):
+        """Commit to reading ``keys`` after their lookups (vLLM 0.35+).
+
+        vLLM 0.35's scheduler calls this where 0.21-0.30 called ``touch``: after
+        the prefix lookups. Its ``keys`` are only those the load will read, which
+        the load itself refreshes; 0.30 touched every key of the request,
+        including the prefix the GPU cache serves. So one TouchCheck covers
+        ``keys`` and the rest of the request's keys (``_request_keys``),
+        refreshing their LRU position in both of the server's pools (dispatch map
+        and memory tier) as 0.30's touch did, and fills the kept lookup answers.
+        Without it, a prefix the GPU keeps serving is never refreshed in certus
+        and ages out of its DRAM tier while in use.
+
+        The reply carries each key's residency; only ``keys``' decides. A key no longer resident on
+        every TP shard (evicted since its lookup) makes the set uncommittable:
+        returning None makes vLLM recompute the request instead of reaching a
+        load whose Pin fails. Certus pins at ``prepare_load``, not here, so an
+        empty ``keys`` (vLLM's release) holds nothing and returns None, as a
+        committed set is never empty. The tier a hit came from is not in the
+        Check reply, so every key reports ``EXTERNAL_UNSPECIFIED``, as the 0.34
+        base's ``get_load_source`` default did."""
+        keys = list(keys)
+        if not keys:
+            return None
+        committed = set(_keys_to_u64s(keys))
+        others = [k for k in self._request_keys(req_context) if _key_to_u64(k) not in committed]
+        resident = self.touch(keys + others, req_context)
+        if not all(resident[:len(keys)]):
+            return None
+        from .compat import external_hit_source
+
+        source = external_hit_source()
+        return {k: source for k in keys}
+
+    @staticmethod
+    def _request_keys(req_context) -> list:
+        """Every chunk key of the request so far, in order (vLLM 0.35+:
+        ``ReqContext.get_prefix_keys(None)``, which the scheduler's context
+        enumerates from the request's block hashes, so it includes the prefix the
+        GPU cache serves). Empty on older versions, whose contexts lack it."""
+        get = getattr(req_context, "get_prefix_keys", None)
+        return list(get(None)) if get is not None else []
+
+    def _refresh(self, keys: list) -> None:
+        """TouchCheck ``keys`` on every TP shard for their LRU refresh only; the
+        reply is not kept (a store follows, which may evict)."""
+        int_keys = _keys_to_u64s(keys)
+        if not int_keys:
+            return
+        if self._world_size == 1:
+            self._ring.touch_states(int_keys, promote=False)
+        else:
+            self._ring.touch_states([nk for k in int_keys for nk in self._ns_all(k)], promote=False)
+
+    def on_step_end(self, context):
+        """Complete the transfers workers finished (vLLM 0.35+).
+
+        0.35 replaces ``complete_load``, ``complete_store``, ``take_events``,
+        ``has_pending_work`` and ``get_stats`` with this one call, made after
+        each worker report and with no transfers on other steps. Each completed
+        job goes to the method older versions call for it: a load (no
+        ``trigger``) unpins, a store commits or, if it failed, aborts. Events
+        are then drained as ``take_events`` drains them (stores before
+        removals), and no steps or stats are requested."""
+        for t in context.transfers:
+            if t.trigger is None:
+                self.complete_load(t.keys, t.req_context)
+            else:
+                self.complete_store(
+                    t.keys, t.req_context, success=t.success, trigger=t.trigger
+                )
+        from .compat import step_result
+
+        return step_result(pending=False, events=list(self.take_events()))
 
     def on_request_finished(self, req_context=None) -> None:
         req_id = getattr(req_context, "req_id", None)
@@ -649,8 +729,10 @@ class ShmqCertusOffloadingManager(OffloadingManager):
         self._lookup_cache.clear()
         self._raw_lookup_cache.clear()
 
-    def touch(self, keys: Iterable[OffloadKey], req_context=None) -> None:
-        # A touch that follows a lookup replaces the previous request's answers
+    def touch(self, keys: Iterable[OffloadKey], req_context=None) -> list[bool]:
+        # Returns each key's residency from the TouchCheck reply (RESIDENT on
+        # every TP shard), in key order; vLLM's callers ignore it, commit_hits
+        # reads it. A touch that follows a lookup replaces the previous request's answers
         # with this one's; a touch that finds the maps expired drops them. In
         # both cases, and when the maps are empty, the fill time restarts now.
         # Otherwise (several touches in a row, e.g. one per KV group of one
@@ -669,17 +751,22 @@ class ShmqCertusOffloadingManager(OffloadingManager):
         keys = list(keys)
         int_keys = _keys_to_u64s(keys)
         if not int_keys:
-            return
+            return []
         if not ttl_ns:
             # Cache disabled: the TouchCheck still advances every shard's LRU
-            # position; its residency reply is not kept.
-            if self._world_size == 1:
-                self._ring.touch_states(int_keys, promote=False)
+            # position; its residency reply is returned, not kept.
+            w = self._world_size
+            if w == 1:
+                states = self._ring.touch_states(int_keys, promote=False)
             else:
-                self._ring.touch_states(
+                states = self._ring.touch_states(
                     [nk for k in int_keys for nk in self._ns_all(k)], promote=False
                 )
-            return
+            flags = [s == CHECK_RESIDENT for s in states]
+            return [
+                len(flags[i * w:(i + 1) * w]) == w and all(flags[i * w:(i + 1) * w])
+                for i in range(len(int_keys))
+            ]
         # Residency comes from the touch reply itself (fused TouchCheck) and is
         # kept for the lookups of the requests the scheduler handles next (see
         # __init__). resident_only semantics: only RESIDENT counts, a PENDING
@@ -718,18 +805,27 @@ class ShmqCertusOffloadingManager(OffloadingManager):
             # touch()'s raw entry for a later key stale; drop the whole map so
             # every lookup takes the fold path until the maps are next cleared.
             self._raw_lookup_cache.clear()
+        return [self._lookup_cache[k] for k in int_keys]
 
     # ── store ──
 
     def prepare_store(
-        self, keys: Iterable[OffloadKey], req_context=None
+        self, keys: Iterable[OffloadKey], req_context=None, *, trigger=None
     ) -> PrepareStoreOutput | None:
+        # ``trigger`` (0.34+ StoreTrigger: why the scheduler is storing) does not
+        # change what certus stores, so it is accepted and not read.
         keys_list = list(keys)
         int_keys = _keys_to_u64s(keys_list)
         session_id = _session_id_to_u64(req_context)
         # The Reserve below may make the server evict other blocks, which kept
         # lookup answers could still report as resident: drop them all.
         self._drop_lookup_cache()
+        # vLLM 0.35+: refresh the request's other keys first, as 0.30's
+        # _build_store_jobs touched them on every storing step, so a prefix the
+        # GPU serves stays fresh in certus while the request runs (see
+        # commit_hits). A no-op on older versions.
+        storing = set(int_keys)
+        self._refresh([k for k in self._request_keys(req_context) if _key_to_u64(k) not in storing])
 
         # Filter out keys already cached (consecutive dedup is vLLM's concern;
         # here we just avoid re-storing existing entries). "Already cached" means
@@ -843,7 +939,8 @@ class ShmqCertusOffloadingManager(OffloadingManager):
             self._store_drop_log_next = self._store_dropped_blocks * 2
 
     def complete_store(
-        self, keys: Iterable[OffloadKey], req_context=None, success: bool = True
+        self, keys: Iterable[OffloadKey], req_context=None, success: bool = True,
+        *, trigger=None,
     ) -> None:
         keys = list(keys)  # read more than once: the commit, its group, the store event
         int_keys = _keys_to_u64s(keys)

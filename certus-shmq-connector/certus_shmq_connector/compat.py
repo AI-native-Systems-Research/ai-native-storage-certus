@@ -22,7 +22,7 @@ Three techniques, each handling a different kind of change:
    touching vLLM's shapes directly. Each version branch lives in exactly one
    place.
 
-Supported (built + smoke-tested) versions: 0.20, 0.22, 0.23, 0.24, 0.26, 0.29, 0.30.
+Supported (built + smoke-tested) versions: 0.20, 0.22, 0.23, 0.24, 0.26, 0.29, 0.30, 0.34, 0.35.
 Values in the matrix are seeded from the 0.20 baseline; each is confirmed or corrected
 as the version walk builds and smoke-tests that release. Entries still awaiting
 empirical confirmation on a given version are marked ``# TODO(verify @0.xx)``.
@@ -36,6 +36,30 @@ gained ``kv_cache_layout``). The material 0.30 *tiering* changes (backpressure d
 ParentManager, serve_external_requests(parent), kvcr tier) are NOT gated here because
 this connector is a top-level OffloadingSpec, not a SecondaryTierManager — see
 knowledge/contracts/vllm-offloading-interface-v030.yaml.
+
+0.34 note: verified against vLLM main at 0fda86a35419 (the release BLIS models, 1,043
+commits past v0.34.0rc0). Two deltas reach the connector. The worker's ``submit_store``
+/ ``submit_load`` receive resolved ``DevicePointers`` instead of a ``GPULoadStoreSpec``
+(``device_pointers_submit``; ``gpu_blocks_from_device_pointers`` recovers the block ids
+the transport sends). The scheduler no longer calls ``OffloadingManager.touch``
+(``manager_touch_called``), so certus's LRU is refreshed only by lookups and loads.
+``prepare_store`` / ``complete_store`` also take a keyword ``trigger`` (StoreTrigger),
+which the manager accepts on every version (superset signature, no flag). The v0.34.0
+release differs: it predates StoreTrigger; the superset signature serves it too.
+
+0.35 note: verified against vLLM main at 3b3ffc977c2a (the release BLIS models). The
+manager interface changed (``manager_step_end``): ``commit_hits(keys, req_context)``,
+called after the prefix lookups for the keys a load will read, returns each key's
+source or None (recompute); ``on_step_end(StepEndContext)`` completes the finished
+loads and stores and returns a ``StepResult`` (pending, events, stats), replacing
+``complete_load``, ``complete_store``, ``take_events``, ``has_pending_work`` and
+``get_stats``; ``on_schedule_end`` returns the pending flag; ``prepare_store``'s
+output gained ``keys_to_retry`` (default empty). The manager implements both
+interfaces; on 0.35 ``commit_hits`` sends the TouchCheck ``touch`` sent up to 0.30, so
+committed keys refresh both of the server's pools again. The worker interface and
+``DevicePointers`` are unchanged from 0.34. A layer whose blocks are contiguous only
+within a head now arrives as one canonical tensor per head; ``extract_gpu_ptrs``
+exports one region per tensor, so it needs no branch.
 """
 
 from __future__ import annotations
@@ -54,6 +78,8 @@ SUPPORTED_VERSIONS: tuple[tuple[int, int], ...] = (
     (0, 26),
     (0, 29),
     (0, 30),
+    (0, 34),
+    (0, 35),
 )
 
 
@@ -195,6 +221,28 @@ FEATURES: dict[str, "callable"] = {
     # 0.29 that hook took legacy names ("HND"/"NHD") and block-outermost layouts
     # did not exist, so CERTUS_KV_CACHE_LAYOUT=BLHNC needs 0.29 or later.
     "kvcache_layout_enum": lambda v: v >= (0, 29),  # verified @0.30 (vllm/v1/kv_cache_layout.py)
+    # ── 0.34 ──
+    # The worker's ``submit_store(job_id, device_ptrs, dst_spec)`` and
+    # ``submit_load(job_id, src_spec, device_ptrs, expedited=False)`` receive
+    # ``DevicePointers`` (pointer and size arrays per group x data_ref x block, plus
+    # per-group block counts and logical block offsets) where 0.26-0.30 passed a
+    # ``GPULoadStoreSpec``. The worker detects the shape at run time; this flag
+    # records where it starts. Verified @0.34 (0fda86a35419, base.py), absent @0.30.
+    # Conservative floor: 0.31-0.33 were not inspected.
+    "device_pointers_submit": lambda v: v >= (0, 34),
+    # The OffloadingConnector scheduler calls ``OffloadingManager.touch`` on every
+    # lookup pass up to 0.30; at 0.34 the method is gone from the base and the
+    # scheduler never calls it. Declarative: the manager keeps ``touch`` for older
+    # versions, and on 0.34 its fused TouchCheck (LRU refresh plus the lookup cache
+    # fill) does not run, so lookups go to the commit-group Check. Verified @0.30
+    # (scheduler.py calls it), @0.34 (no call).
+    "manager_touch_called": lambda v: v < (0, 34),
+    # ── 0.35 ──
+    # The scheduler calls ``commit_hits`` and ``on_step_end`` (both abstract in the
+    # base) in place of ``complete_load`` / ``complete_store`` / ``take_events`` /
+    # ``has_pending_work``. Declarative: the manager defines both sets. Verified
+    # @0.35 (3b3ffc977c2a, base.py and offloading/scheduler.py), absent @0.34.
+    "manager_step_end": lambda v: v >= (0, 35),
 }
 
 
@@ -213,6 +261,9 @@ class Caps:
     canonical_kv_caches: bool
     kvcache_layout_field: bool
     kvcache_layout_enum: bool
+    device_pointers_submit: bool
+    manager_touch_called: bool
+    manager_step_end: bool
 
 
 def caps_for(v: tuple[int, int]) -> Caps:
@@ -375,6 +426,8 @@ __all__ = [
     "block_bytes_from_offloading_config",
     "kv_cache_layout_name",
     "gpu_block_ids",
+    "gpu_blocks_from_device_pointers",
+    "is_device_pointers",
     "new_request_offloading_context",
     "lookup_result",
     "worker_base_class",
@@ -428,6 +481,26 @@ def _lazy_base_attr(name: str):
         return getattr(importlib.import_module("vllm.v1.kv_offload.base"), name)
     except (ImportError, AttributeError) as _e:
         raise _import_error(f"{name} (from vllm.v1.kv_offload.base)", _e)
+
+
+def external_hit_source():
+    """The ``CacheHitSource`` a certus hit reports from ``commit_hits`` (0.35+).
+
+    Certus's Check reply does not say which of its tiers holds a block, so every
+    hit is ``EXTERNAL_UNSPECIFIED``, the value the 0.34 base's ``get_load_source``
+    returned for a manager that does not override it."""
+    import importlib
+
+    try:
+        mod = importlib.import_module("vllm.v1.metrics.cache_hit_source")
+        return mod.CacheHitSource.EXTERNAL_UNSPECIFIED
+    except (ImportError, AttributeError) as _e:
+        raise _import_error("CacheHitSource (from vllm.v1.metrics.cache_hit_source)", _e)
+
+
+def step_result(*, pending: bool, events: list):
+    """Build the ``StepResult`` ``on_step_end`` returns (0.35+; no stats)."""
+    return _lazy_base_attr("StepResult")(pending=pending, events=events, stats=None)
 
 
 def offload_event_medium():
@@ -609,6 +682,84 @@ def gpu_first_block_index(load_store_spec) -> int:
             f"Certus shmq connector supports one KV cache group; got {len(sizes)}"
         )
     return int(indices[0])
+
+
+def is_device_pointers(spec) -> bool:
+    """True if ``spec`` is a 0.34+ ``DevicePointers`` rather than a
+    ``GPULoadStoreSpec``. Detected by shape, so a worker built on one version is
+    not mis-routed by a version-detection miss."""
+    return hasattr(spec, "ptrs") and hasattr(spec, "group_block_counts")
+
+
+def gpu_blocks_from_device_pointers(
+    device_ptrs, tensor_bases: list[tuple[int, int]]
+) -> tuple[list[int], int]:
+    """GPU block ids and the first block's index in the request, from 0.34+
+    ``DevicePointers``.
+
+    vLLM 0.34 resolves a transfer's GPU side to device pointers before the worker
+    sees it (``pointer_utils.resolve_device_pointers``: ``base + block_id *
+    row_stride`` per data_ref). The connector's transport addresses GPU memory as a
+    block id against each region's IPC handle, so the ids are recovered here: the
+    pointers of each data_ref are matched to the KV tensor (``tensor_bases``: the
+    ``(data_ptr, stride_bytes)`` pairs ``extract_gpu_ptrs`` returned) whose rows
+    hold them, and divided out by its stride. Every data_ref must give the same
+    ids, since one block spans all of them.
+
+    Returns ``(block_ids, first_block_index)``, the shapes ``gpu_block_ids`` and
+    ``gpu_first_block_index`` return for a ``GPULoadStoreSpec``.
+    """
+    counts = [int(c) for c in device_ptrs.group_block_counts]
+    nonempty = [i for i, c in enumerate(counts) if c]
+    if len(nonempty) > 1:
+        raise ValueError(
+            f"Certus shmq connector supports one KV cache group; got {len(nonempty)} non-empty"
+        )
+    if not nonempty:
+        return [], 0
+    group = nonempty[0]
+    n = counts[group]
+    refs = [int(r) for r in device_ptrs.group_data_ref_counts]
+    offset = sum(c * r for c, r in zip(counts[:group], refs[:group]))
+    ptrs = [int(p) for p in device_ptrs.ptrs[offset : offset + n * refs[group]]]
+    if len(ptrs) != n * refs[group]:
+        raise ValueError(
+            f"DevicePointers holds {len(device_ptrs.ptrs)} pointers; group {group} needs "
+            f"{offset + n * refs[group]}"
+        )
+    ids: list[int] | None = None
+    for r in range(refs[group]):
+        chunk = ptrs[r * n : (r + 1) * n]
+        base, stride = _tensor_for_pointer(chunk[0], tensor_bases)
+        these = []
+        for p in chunk:
+            delta = p - base
+            if delta < 0 or delta % stride:
+                raise ValueError(
+                    f"device pointer {p:#x} is not a block row of the KV tensor at "
+                    f"{base:#x} (stride {stride})"
+                )
+            these.append(delta // stride)
+        if ids is None:
+            ids = these
+        elif these != ids:
+            raise ValueError(
+                f"data_ref {r} of group {group} addresses other blocks than data_ref 0"
+            )
+    first = int(device_ptrs.block_indices[group]) if len(device_ptrs.block_indices) else 0
+    return ids or [], first
+
+
+def _tensor_for_pointer(ptr: int, tensor_bases: list[tuple[int, int]]) -> tuple[int, int]:
+    """The ``(data_ptr, stride_bytes)`` of the KV tensor whose rows hold ``ptr``:
+    the one with the highest base at or below it."""
+    best = None
+    for base, stride in tensor_bases:
+        if base <= ptr and (best is None or base > best[0]):
+            best = (int(base), int(stride))
+    if best is None or best[1] <= 0:
+        raise ValueError(f"device pointer {ptr:#x} lies below every KV tensor")
+    return best
 
 
 def new_request_offloading_context():
