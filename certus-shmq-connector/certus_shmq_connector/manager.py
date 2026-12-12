@@ -392,7 +392,7 @@ class ShmqCertusOffloadingManager(OffloadingManager):
         return [ns_key(logical_key, r, self._world_size) for r in range(self._world_size)]
 
     def _check_all_present(
-        self, logical_keys: list[int], *, resident_only: bool = False
+        self, logical_keys: list[int], *, resident_only: bool = False, touch: bool = False
     ) -> dict[int, bool]:
         """Batched Check over every per-rank key. A logical block is present iff
         ALL W of its shards are present — a load needs every shard, so partial
@@ -410,12 +410,16 @@ class ShmqCertusOffloadingManager(OffloadingManager):
           has no dispatch-map entry yet, so if vLLM counts it as a hit it issues a
           load that finds NotExist and fatally fails the transfer. Treating it as a
           miss makes vLLM recompute the (not-yet-loadable) block instead — correct
-          and cheap, since it only affects blocks momentarily in flight."""
+          and cheap, since it only affects blocks momentarily in flight.
+
+        ``touch`` sends a TouchCheck instead: the same tri-state, and each key's
+        LRU position refreshed in both of the server's pools."""
         w = self._world_size
         if not logical_keys:
             return {}
         expanded = [nk for k in logical_keys for nk in self._ns_all(k)]
-        states = self._ring.check_states(expanded)
+        states = (self._ring.touch_states(expanded, promote=False) if touch
+                  else self._ring.check_states(expanded))
         if resident_only:
             flags = [s == CHECK_RESIDENT for s in states]
         else:
@@ -684,17 +688,6 @@ class ShmqCertusOffloadingManager(OffloadingManager):
         get = getattr(req_context, "get_prefix_keys", None)
         return list(get(None)) if get is not None else []
 
-    def _refresh(self, keys: list) -> None:
-        """TouchCheck ``keys`` on every TP shard for their LRU refresh only; the
-        reply is not kept (a store follows, which may evict)."""
-        int_keys = _keys_to_u64s(keys)
-        if not int_keys:
-            return
-        if self._world_size == 1:
-            self._ring.touch_states(int_keys, promote=False)
-        else:
-            self._ring.touch_states([nk for k in int_keys for nk in self._ns_all(k)], promote=False)
-
     def on_step_end(self, context):
         """Complete the transfers workers finished (vLLM 0.35+).
 
@@ -820,18 +813,21 @@ class ShmqCertusOffloadingManager(OffloadingManager):
         # The Reserve below may make the server evict other blocks, which kept
         # lookup answers could still report as resident: drop them all.
         self._drop_lookup_cache()
-        # vLLM 0.35+: refresh the request's other keys first, as 0.30's
-        # _build_store_jobs touched them on every storing step, so a prefix the
-        # GPU serves stays fresh in certus while the request runs (see
-        # commit_hits). A no-op on older versions.
+        # vLLM 0.35+: the existence check below is a TouchCheck that also covers
+        # the request's other keys, as 0.30's _build_store_jobs touched every key
+        # of the request on each storing step, so a prefix the GPU serves stays
+        # fresh in certus while the request runs (see commit_hits). vLLM offers
+        # the GPU-served prefix here too, already stored: that offer is its use.
+        # Older versions (no get_prefix_keys) keep the plain Check.
+        request_keys = self._request_keys(req_context)
         storing = set(int_keys)
-        self._refresh([k for k in self._request_keys(req_context) if _key_to_u64(k) not in storing])
+        others = [k for k in dict.fromkeys(_keys_to_u64s(request_keys)) if k not in storing]
 
         # Filter out keys already cached (consecutive dedup is vLLM's concern;
         # here we just avoid re-storing existing entries). "Already cached" means
         # ALL W shards present; a partially-resident block (some ranks evicted)
         # is re-stored so every shard is repopulated together.
-        exists = self._check_all_present(int_keys)
+        exists = self._check_all_present(int_keys + others, touch=bool(request_keys))
         to_store_pairs = [
             (orig, k) for orig, k in zip(keys_list, int_keys) if not exists.get(k, False)
         ]

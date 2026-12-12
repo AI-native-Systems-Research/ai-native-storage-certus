@@ -143,15 +143,33 @@ def test_commit_hits_also_refreshes_the_gpu_served_prefix(v035, monkeypatch):
     assert _calls_of(ring, "touch") == [([_u64(mgr, k) for k in loaded + prefix], False)]
 
 
-def test_prepare_store_refreshes_the_requests_other_keys(v035):
-    # As 0.30's _build_store_jobs touched the request's keys on every storing step.
+def test_prepare_store_touches_the_offered_and_the_requests_other_keys(v035):
+    # As 0.30's _build_store_jobs touched every key of the request on each storing
+    # step: the existence check is a TouchCheck over the offered keys and the rest.
     ring = FakeRing()
     mgr = ShmqCertusOffloadingManager(ring, block_size_bytes=4096)
     prefix, new = [_key(40), _key(41)], [_key(42)]
     mgr.prepare_store(new, _ReqContext(prefix + new), trigger="ON_COMPUTE")
+    assert _calls_of(ring, "touch") == [([_u64(mgr, k) for k in new + prefix], False)]
+    assert _calls_of(ring, "check_states") == []
     names = [n for n, _ in ring.calls]
-    assert _calls_of(ring, "touch") == [([_u64(mgr, k) for k in prefix], False)]
     assert names.index("touch") < names.index("reserve")
+
+
+def test_a_reoffered_gpu_served_prefix_is_touched_not_restored(v035):
+    # What vLLM 0.35 does for a request whose prefix the GPU serves: it offers
+    # every key, the prefix already in certus. The offer refreshes the prefix
+    # (a plain Check would refresh only the dispatch map), and only the new
+    # key is reserved.
+    ring = FakeRing()
+    mgr = ShmqCertusOffloadingManager(ring, block_size_bytes=4096)
+    prefix, new = [_key(60), _key(61), _key(62)], [_key(63)]
+    for k in prefix:
+        ring.exists[_u64(mgr, k)] = True
+    out = mgr.prepare_store(prefix + new, _ReqContext(prefix + new), trigger="ON_COMPUTE")
+    assert _calls_of(ring, "touch") == [([_u64(mgr, k) for k in prefix + new], False)]
+    assert [e[0] for e in _calls_of(ring, "reserve")[0]] == [_u64(mgr, new[0])]
+    assert out.keys_to_store == new
 
 
 def test_without_prefix_keys_nothing_extra_is_sent(v035):
@@ -160,6 +178,7 @@ def test_without_prefix_keys_nothing_extra_is_sent(v035):
     mgr = ShmqCertusOffloadingManager(ring, block_size_bytes=4096)
     mgr.prepare_store([_key(50)], object(), trigger="ON_COMPUTE")
     assert _calls_of(ring, "touch") == []
+    assert _calls_of(ring, "check_states") == [[_u64(mgr, _key(50))]]
 
 
 # ── on_step_end ──
