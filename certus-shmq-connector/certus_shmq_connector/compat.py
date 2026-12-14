@@ -22,7 +22,8 @@ Three techniques, each handling a different kind of change:
    touching vLLM's shapes directly. Each version branch lives in exactly one
    place.
 
-Supported (built + smoke-tested) versions: 0.20, 0.22, 0.23, 0.24, 0.26, 0.29, 0.30, 0.34.
+Supported (built + smoke-tested) versions: 0.20, 0.22, 0.23, 0.24, 0.26, 0.29, 0.30, 0.34,
+0.35.
 Values in the matrix are seeded from the 0.20 baseline; each is confirmed or corrected
 as the version walk builds and smoke-tests that release. Entries still awaiting
 empirical confirmation on a given version are marked ``# TODO(verify @0.xx)``.
@@ -37,15 +38,29 @@ ParentManager, serve_external_requests(parent), kvcr tier) are NOT gated here be
 this connector is a top-level OffloadingSpec, not a SecondaryTierManager — see
 knowledge/contracts/vllm-offloading-interface-v030.yaml.
 
-0.34 note: verified against vLLM main at 0fda86a35419 (the release BLIS models, 1,043
-commits past v0.34.0rc0). Two deltas reach the connector. The worker's ``submit_store``
-/ ``submit_load`` receive resolved ``DevicePointers`` instead of a ``GPULoadStoreSpec``
-(``device_pointers_submit``; ``gpu_blocks_from_device_pointers`` recovers the block ids
-the transport sends). The scheduler no longer calls ``OffloadingManager.touch``
-(``manager_touch_called``), so certus's LRU is refreshed only by lookups and loads.
-``prepare_store`` / ``complete_store`` also take a keyword ``trigger`` (StoreTrigger),
-which the manager accepts on every version (superset signature, no flag). The v0.34.0
-release differs: it predates StoreTrigger; the superset signature serves it too.
+0.34 note: first written against vLLM main at 0fda86a35419 (1,043 commits past
+v0.34.0rc0, an ancestor of v0.35.0) and re-checked against the v0.34.0 tag. Two deltas
+reach the connector. The worker's ``submit_store`` / ``submit_load`` receive resolved
+``DevicePointers`` instead of a ``GPULoadStoreSpec`` (``device_pointers_submit``, exact
+at v0.34.0: v0.33.0 still passes the spec; ``gpu_blocks_from_device_pointers`` recovers
+the block ids the transport sends). ``OffloadingManager.touch`` is gone from the base;
+the scheduler had already stopped calling it at 0.31 (``manager_touch_called``), so
+certus's LRU is refreshed only by lookups and loads. ``submit_load``'s ``expedited``
+flag dates from 0.33 (``submit_load_expedited``).
+
+0.35 note: verified against the v0.35.0 tag (4cc0dd4cb9). ``prepare_store`` /
+``complete_store`` gain a REQUIRED keyword-only ``trigger: StoreTrigger`` (ON_COMPUTE /
+ON_HANDOFF) that the scheduler always passes (``store_trigger_kwarg``); the manager's
+superset signature (``*, trigger=None``) serves every version, and certus stores the
+same bytes whatever the trigger. Everything else 0.35 adds has a base default the
+connector inherits: ``PrepareStoreOutput.keys_to_retry`` (default empty: certus stores
+all or nothing), ``OffloadingWorker.start_deferred_setup`` / ``is_ready`` (no deferred
+setup), ``OffloadingSpec.async_init`` (False) and ``access_mode`` (from extra_config).
+Many base dataclasses (``ReqContext``, ``TransferResult``, ``PrepareStoreOutput``,
+``OffloadingEvent``...) became ``slots=True``; the connector sets no ad-hoc attributes
+on them. With an LHBNC KV layout, 0.35's worker registers one canonical tensor per
+attention head (``page // num_heads`` rows), so a block spans L*H regions; the
+DevicePointers adapter and the transport handle that like any other region count.
 """
 
 from __future__ import annotations
@@ -65,6 +80,7 @@ SUPPORTED_VERSIONS: tuple[tuple[int, int], ...] = (
     (0, 29),
     (0, 30),
     (0, 34),
+    (0, 35),
 )
 
 
@@ -206,22 +222,38 @@ FEATURES: dict[str, "callable"] = {
     # 0.29 that hook took legacy names ("HND"/"NHD") and block-outermost layouts
     # did not exist, so CERTUS_KV_CACHE_LAYOUT=BLHNC needs 0.29 or later.
     "kvcache_layout_enum": lambda v: v >= (0, 29),  # verified @0.30 (vllm/v1/kv_cache_layout.py)
+    # 0.33 added ``expedited: bool = False`` to ``OffloadingWorker.submit_load``;
+    # the scheduler's synchronous loads pass ``expedited=True`` by keyword. The
+    # worker accepts it on every version (superset signature) and ignores it: loads
+    # already start as soon as vLLM's stream passes their mark. Declarative.
+    # Verified @0.32 (absent), @0.33 (offloading/worker.py passes it).
+    "submit_load_expedited": lambda v: v >= (0, 33),
     # ── 0.34 ──
     # The worker's ``submit_store(job_id, device_ptrs, dst_spec)`` and
     # ``submit_load(job_id, src_spec, device_ptrs, expedited=False)`` receive
     # ``DevicePointers`` (pointer and size arrays per group x data_ref x block, plus
     # per-group block counts and logical block offsets) where 0.26-0.30 passed a
     # ``GPULoadStoreSpec``. The worker detects the shape at run time; this flag
-    # records where it starts. Verified @0.34 (0fda86a35419, base.py), absent @0.30.
-    # Conservative floor: 0.31-0.33 were not inspected.
+    # records where it starts. Verified @0.33.0 (worker.py passes the spec),
+    # @0.34.0 and @0.35.0 (resolve_device_pointers), so the floor is exact.
     "device_pointers_submit": lambda v: v >= (0, 34),
     # The OffloadingConnector scheduler calls ``OffloadingManager.touch`` on every
-    # lookup pass up to 0.30; at 0.34 the method is gone from the base and the
-    # scheduler never calls it. Declarative: the manager keeps ``touch`` for older
-    # versions, and on 0.34 its fused TouchCheck (LRU refresh plus the lookup cache
-    # fill) does not run, so lookups go to the commit-group Check. Verified @0.30
-    # (scheduler.py calls it), @0.34 (no call).
-    "manager_touch_called": lambda v: v < (0, 34),
+    # lookup pass up to 0.30; from 0.31 (upstream PR #51787) it never calls it, and
+    # at 0.34 the method is gone from the base. Declarative: the manager keeps
+    # ``touch`` for older versions, and from 0.31 its fused TouchCheck (LRU refresh
+    # plus the lookup cache fill) does not run, so lookups go to the commit-group
+    # Check. Verified @0.30.0 (3 calls in offloading/scheduler.py), @0.31.0,
+    # @0.32.0, @0.33.0 (none; base still defines touch), @0.34.0, @0.35.0 (gone).
+    "manager_touch_called": lambda v: v < (0, 31),
+    # ── 0.35 ──
+    # ``OffloadingManager.prepare_store(keys, req_context, *, trigger)`` and
+    # ``complete_store(keys, req_context, *, trigger, success=True)`` take a
+    # REQUIRED keyword-only ``StoreTrigger`` (ON_COMPUTE: the chunks are complete;
+    # ON_HANDOFF: a recurrent state block about to be reused). The scheduler always
+    # passes it by keyword. Declarative: the manager's superset signature takes
+    # ``*, trigger=None`` on every version and certus stores the same way for both.
+    # Verified @0.34.0 (absent), @0.35.0 (base.py, offloading/scheduler.py).
+    "store_trigger_kwarg": lambda v: v >= (0, 35),
 }
 
 
@@ -240,8 +272,10 @@ class Caps:
     canonical_kv_caches: bool
     kvcache_layout_field: bool
     kvcache_layout_enum: bool
+    submit_load_expedited: bool
     device_pointers_submit: bool
     manager_touch_called: bool
+    store_trigger_kwarg: bool
 
 
 def caps_for(v: tuple[int, int]) -> Caps:
@@ -664,9 +698,14 @@ def gpu_blocks_from_device_pointers(
     hold them, and divided out by its stride. Every data_ref must give the same
     ids, since one block spans all of them.
 
+    Vectorized: it runs on vLLM's step path, once per transfer, over blocks x
+    data_refs pointers (32 layers, or L*H with 0.35's per-head LHBNC tensors).
+
     Returns ``(block_ids, first_block_index)``, the shapes ``gpu_block_ids`` and
     ``gpu_first_block_index`` return for a ``GPULoadStoreSpec``.
     """
+    import numpy as np
+
     counts = [int(c) for c in device_ptrs.group_block_counts]
     nonempty = [i for i, c in enumerate(counts) if c]
     if len(nonempty) > 1:
@@ -678,46 +717,61 @@ def gpu_blocks_from_device_pointers(
     group = nonempty[0]
     n = counts[group]
     refs = [int(r) for r in device_ptrs.group_data_ref_counts]
+    n_refs = refs[group]
     offset = sum(c * r for c, r in zip(counts[:group], refs[:group]))
-    ptrs = [int(p) for p in device_ptrs.ptrs[offset : offset + n * refs[group]]]
-    if len(ptrs) != n * refs[group]:
+    all_ptrs = np.asarray(device_ptrs.ptrs, dtype=np.uint64)
+    ptrs = all_ptrs[offset : offset + n * n_refs]
+    if ptrs.size != n * n_refs:
         raise ValueError(
-            f"DevicePointers holds {len(device_ptrs.ptrs)} pointers; group {group} needs "
-            f"{offset + n * refs[group]}"
+            f"DevicePointers holds {all_ptrs.size} pointers; group {group} needs "
+            f"{offset + n * n_refs}"
         )
-    ids: list[int] | None = None
-    for r in range(refs[group]):
-        chunk = ptrs[r * n : (r + 1) * n]
-        base, stride = _tensor_for_pointer(chunk[0], tensor_bases)
-        these = []
-        for p in chunk:
-            delta = p - base
-            if delta < 0 or delta % stride:
-                raise ValueError(
-                    f"device pointer {p:#x} is not a block row of the KV tensor at "
-                    f"{base:#x} (stride {stride})"
-                )
-            these.append(delta // stride)
-        if ids is None:
-            ids = these
-        elif these != ids:
+    first = int(device_ptrs.block_indices[group]) if len(device_ptrs.block_indices) else 0
+    if n_refs == 0:
+        return [], first
+    # One row per data_ref, one column per block.
+    grid = ptrs.reshape(n_refs, n)
+    bases, strides = _tensors_for_pointers(grid[:, 0], tensor_bases)
+    below = grid < bases[:, None]
+    delta = grid - bases[:, None]  # wraps where ``below``; those are refused first
+    bad = below | (delta % strides[:, None] != 0)
+    if bad.any():
+        r, c = (int(x) for x in np.argwhere(bad)[0])
+        raise ValueError(
+            f"device pointer {int(grid[r, c]):#x} is not a block row of the KV tensor "
+            f"at {int(bases[r]):#x} (stride {int(strides[r])})"
+        )
+    ids = delta // strides[:, None]
+    if n_refs > 1:
+        differ = (ids != ids[0]).any(axis=1)
+        if differ.any():
+            r = int(np.argmax(differ))
             raise ValueError(
                 f"data_ref {r} of group {group} addresses other blocks than data_ref 0"
             )
-    first = int(device_ptrs.block_indices[group]) if len(device_ptrs.block_indices) else 0
-    return ids or [], first
+    return [int(b) for b in ids[0].tolist()], first
 
 
-def _tensor_for_pointer(ptr: int, tensor_bases: list[tuple[int, int]]) -> tuple[int, int]:
-    """The ``(data_ptr, stride_bytes)`` of the KV tensor whose rows hold ``ptr``:
-    the one with the highest base at or below it."""
-    best = None
-    for base, stride in tensor_bases:
-        if base <= ptr and (best is None or base > best[0]):
-            best = (int(base), int(stride))
-    if best is None or best[1] <= 0:
-        raise ValueError(f"device pointer {ptr:#x} lies below every KV tensor")
-    return best
+def _tensors_for_pointers(ptrs, tensor_bases: list[tuple[int, int]]):
+    """Per pointer, the ``(data_ptr, stride_bytes)`` of the KV tensor whose rows
+    hold it: the one with the highest base at or below it. Returned as two uint64
+    arrays aligned with ``ptrs``."""
+    import numpy as np
+
+    if not tensor_bases:
+        raise ValueError(f"device pointer {int(ptrs[0]):#x} lies below every KV tensor")
+    order = sorted((int(b), int(s)) for b, s in tensor_bases)
+    sorted_bases = np.array([b for b, _ in order], dtype=np.uint64)
+    sorted_strides = np.array([s for _, s in order], dtype=np.int64)
+    idx = np.searchsorted(sorted_bases, ptrs, side="right") - 1
+    if (idx < 0).any():
+        p = int(ptrs[int(np.argmax(idx < 0))])
+        raise ValueError(f"device pointer {p:#x} lies below every KV tensor")
+    strides = sorted_strides[idx]
+    if (strides <= 0).any():
+        p = int(ptrs[int(np.argmax(strides <= 0))])
+        raise ValueError(f"device pointer {p:#x} lies below every KV tensor")
+    return sorted_bases[idx], strides.astype(np.uint64)
 
 
 def new_request_offloading_context():

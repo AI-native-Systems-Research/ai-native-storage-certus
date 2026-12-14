@@ -57,7 +57,8 @@ def _device_pointers(groups, tensors, block_indices):
 
 @pytest.mark.parametrize(
     "version, expected",
-    [((0, 26), False), ((0, 30), False), ((0, 34), True)],
+    [((0, 26), False), ((0, 30), False), ((0, 33), False), ((0, 34), True),
+     ((0, 35), True)],
 )
 def test_device_pointers_submit_from_0_34(version, expected):
     assert compat.caps_for(version).device_pointers_submit is expected
@@ -65,9 +66,12 @@ def test_device_pointers_submit_from_0_34(version, expected):
 
 @pytest.mark.parametrize(
     "version, expected",
-    [((0, 20), True), ((0, 30), True), ((0, 34), False)],
+    [((0, 20), True), ((0, 30), True), ((0, 31), False), ((0, 33), False),
+     ((0, 34), False), ((0, 35), False)],
 )
-def test_scheduler_stops_calling_touch_at_0_34(version, expected):
+def test_scheduler_stops_calling_touch_at_0_31(version, expected):
+    # vLLM 0.31's scheduler no longer calls touch (PR #51787); 0.34 drops it from
+    # the base.
     assert compat.caps_for(version).manager_touch_called is expected
 
 

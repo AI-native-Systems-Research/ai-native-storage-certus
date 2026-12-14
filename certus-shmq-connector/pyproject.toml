@@ -22,7 +22,8 @@ dependencies = [
 # supported from this single package via certus_shmq_connector.compat (version
 # detection + capability matrix); select the base image with the Dockerfile's
 # VLLM_VERSION build arg.
-# Supported (built + smoke-tested): vllm in {0.20.0, 0.22.0, 0.23.0, 0.24.0, 0.26.0}
+# Supported (compat SUPPORTED_VERSIONS): vllm in {0.20, 0.22, 0.23, 0.24, 0.26, 0.29,
+# 0.30, 0.34, 0.35}. See README.md "Supported vLLM versions" for how each was checked.
 
 [project.optional-dependencies]
 dev = ["pytest"]

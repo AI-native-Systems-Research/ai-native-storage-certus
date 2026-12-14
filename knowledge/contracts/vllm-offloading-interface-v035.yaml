@@ -1,0 +1,70 @@
+# vLLM KV Offload Plugin Interface, v0.35.0: what changed since v0.30.0 for an
+# out-of-tree OffloadingSpec (certus-shmq-connector), release by release. The v0.30
+# contract (vllm-offloading-interface-v030.yaml) stays the baseline; only deltas are
+# listed here. Every file:line is at tag v0.35.0 (4cc0dd4cb9) unless a section says
+# otherwise. vLLM marks this API experimental.
+
+api_version: "v0.35.0"
+api_stability: "Experimental: subject to change between vLLM releases"
+verified_against: "vllm tags v0.30.0, v0.31.0, v0.32.0, v0.33.0, v0.34.0, v0.35.0 (source diff); main 0fda86a35419 (the 0.34 connector PR's target, an ancestor of v0.35.0)"
+connector_supports: ["0.20", "0.22", "0.23", "0.24", "0.26", "0.29", "0.30", "0.34", "0.35"]   # certus_shmq_connector/compat.py SUPPORTED_VERSIONS
+source_checked: ["0.26.0", "0.29.0", "0.30.0", "0.34.0", "0.35.0"]   # certus-shmq-connector/tests/real_vllm_check.py, all checks pass
+gpu_run: "0.34 and 0.35 not yet built into an image or run on a GPU"
+
+paths:
+  B:  vllm/v1/kv_offload/base.py
+  C:  vllm/v1/kv_offload/config.py
+  P:  vllm/v1/kv_offload/pointer_utils.py
+  S:  vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
+  W:  vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
+  OC: vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_compute.py
+  CS: vllm/v1/core/sched/scheduler.py
+
+# Per release. kind: new | modified | deprecated | removed. impact: what the connector
+# does about it (compat FEATURES flag in brackets).
+deltas:
+  "0.31":
+    - {kind: modified, what: "scheduler no longer calls OffloadingManager.touch (upstream PR #51787); B still defines it as a no-op",
+       impact: "declarative [manager_touch_called < 0.31]; TouchCheck and the touch-filled lookup cache never run, lookups use the commit-group Check"}
+    - {kind: new, what: "ReqContext.kv_hints, set/get_offload_key_position", impact: "none (not read)"}
+  "0.32":
+    - {kind: new, what: "OffloadingManager.get_load_source(key, req_context) -> CacheHitSource, default EXTERNAL_UNSPECIFIED", impact: "inherited default"}
+  "0.33":
+    - {kind: modified, what: "OffloadingWorker.submit_load(job_id, src_spec, dst_spec, expedited=False); W passes expedited=True for loads it waits on within the step",
+       impact: "accepted and ignored [submit_load_expedited >= 0.33]: the ready-gate mark is recorded at submit on work already queued, so wait() cannot block on later work"}
+    - {kind: new, what: "OffloadingManager.lock (default nullcontext); S holds it around every manager call except shutdown", impact: "inherited; the manager is entered from the scheduler thread only"}
+    - {kind: new, what: "on_reset_flushed(), config_info(), OffloadingSpec.config_info_keys(), ConfigInfo, OffloadingEvent.metadata_only, OffloadingGroupConfig.sliding_window_size_in_chunks, OffloadingModelConfig.max_model_len",
+       impact: "inherited defaults / not read"}
+  "0.34":
+    - {kind: modified, what: "submit_store(job_id, device_ptrs: DevicePointers, dst_spec) / submit_load(job_id, src_spec, device_ptrs, expedited=False): the GPU side arrives resolved by P:53 resolve_device_pointers (base + block_id * stride(0) per group x data_ref x block) instead of a GPULoadStoreSpec",
+       impact: "[device_pointers_submit >= 0.34] compat.gpu_blocks_from_device_pointers maps the pointers back to block ids against the KV tensors' (data_ptr, stride) and refuses two non-empty groups, a pointer off a block row and data_refs that disagree; the transport is unchanged"}
+    - {kind: removed, what: "OffloadingManager.touch removed from B", impact: "the manager keeps touch() for <= 0.30"}
+    - {kind: new, what: "DevicePointers, DevicePointerGroupInfo, IOCompletion (B:695-731); ReqContext.num_computed_tokens/num_in_flight_tokens/num_prompt_tokens/num_tokens; OffloadingEvent.req_context",
+       impact: "DevicePointers consumed as above; the rest not read. Stored events carry no req_context, so with self_describing_kv_events the events tracker uses the metadata the scheduler recorded at store time (record_store), else a placeholder"}
+  "0.35":
+    - {kind: modified, what: "prepare_store(keys, req_context, *, trigger: StoreTrigger) (B:411) and complete_store(keys, req_context, *, trigger, success=True) (B:438): trigger is required, keyword-only; S:192, S:1567 always pass it",
+       impact: "[store_trigger_kwarg >= 0.35] superset signature `*, trigger=None`; certus stores the same way for ON_COMPUTE and ON_HANDOFF"}
+    - {kind: new, what: "StoreTrigger enum (B:164): ON_COMPUTE (complete chunks), ON_HANDOFF (a recurrent state block about to be reused)", impact: "ON_HANDOFF only arises for hybrid/recurrent groups, which the connector refuses (one KV cache group)"}
+    - {kind: new, what: "PrepareStoreOutput.keys_to_retry (B:212, default []); OC:159 re-offers each group's suffix from the first retried key next step",
+       impact: "left empty: blocks a saturated tier cannot reserve are dropped, as before, so they are not re-offered every step"}
+    - {kind: new, what: "OffloadingWorker.start_deferred_setup() / is_ready() (B:772-781); W:80 calls start_deferred_setup after get_worker; OffloadingSpec.async_init = False (B:815)",
+       impact: "inherited defaults: no deferred setup, always ready"}
+    - {kind: new, what: "OffloadingSpec.access_mode from extra_config 'access_mode' (read|write|readwrite, B:834, C:13); S:263 skips loads or stores accordingly",
+       impact: "set by the base __init__ the spec calls; the manager needs no change"}
+    - {kind: modified, what: "slots=True on ReqContext, PrepareStoreOutput, OffloadingEvent, TransferResult, RequestOffloadingContext, CanonicalKVCache*, DevicePointers, config dataclasses",
+       impact: "none: the connector sets no attributes on them"}
+    - {kind: modified, what: "W registers one canonical tensor per layer AND head when a layer's block stride is below its page (LHBNC): (num_blocks, page // H) int8 views at head * stride(1)",
+       impact: "only with CERTUS_KV_CACHE_LAYOUT=LHBNC (default LBHNC unchanged): L*H regions per block, each its own (ptr, stride); heads' row ranges do not overlap, so pointer-to-tensor matching holds"}
+    - {kind: new, what: "OffloadAccessMode, OffloadingParallelConfig.local_world_size, FSOffloadingSpec in the factory registry, kv_offload/async_lookup.py (moved from tiering/)", impact: "not read"}
+
+unchanged_since_v030:
+  - "abstract set: OffloadingManager.{lookup, prepare_load, prepare_store, on_new_request}; OffloadingWorker.{submit_store, submit_load, get_finished, wait}; OffloadingSpec.{get_manager, get_worker}"
+  - "OffloadingSpec.__init__(config: OffloadingConfig); OffloadingConfig.worker_kv_bytes_per_block, kv_cache_layout, extra_config"
+  - "CanonicalKVCacheTensor(tensor, page_size_bytes), CanonicalKVCacheRef(tensor_idx, page_size_bytes, mapping), CanonicalKVCaches(tensors, group_data_refs)"
+  - "LookupResult {MISS, HIT, HIT_PENDING, RETRY}; RequestOffloadingContext; Medium {CPU, STORAGE}; TransferResult(job_id, success, transfer_size, transfer_time)"
+  - "OffloadingConnector.get_required_kvcache_layout(vllm_config) classmethod: 'LBHNC', 'BLHNC' under hisparse (CertusConnector overrides it)"
+  - "S still asserts `not req_status.transfer_jobs` before a load (needs_disable_async_scheduling stays)"
+
+open_risks:
+  - "The vLLM 0.30.0 finished-KV-load scheduler deadlock fix (benchmarks/kv-offload-replay/vllm-fix-kvload-hol) applies to 0.30.0 only. CS at 0.35 reworked async-load admission (parked reservations, _reserve_parked); whether the circular wait remains is not known without a sustained-load GPU run."
+  - "0.31, 0.32 and 0.33 are not supported rows: they predate DevicePointers but already pass expedited / stopped touch; the connector should work there (the superset signatures cover them) but they were not checked."

@@ -697,7 +697,7 @@ def _build_worker_class():
 
         def _gpu_side(self, gpu):
             """GPU block ids and first-block index from the GPU side of a transfer:
-            a ``GPULoadStoreSpec`` (0.26-0.30) or ``DevicePointers`` (0.34+)."""
+            a ``GPULoadStoreSpec`` (0.26-0.33) or ``DevicePointers`` (0.34+)."""
             if is_device_pointers(gpu):
                 if not self._tensor_bases:
                     raise RuntimeError(
@@ -720,9 +720,11 @@ def _build_worker_class():
 
         def submit_load(self, job_id: int, src_spec, dst_spec, expedited: bool = False) -> bool:
             """Async Certus -> GPU. src = the Certus spec, dst = the GPU side (a GPU
-            spec, or device pointers on 0.34+). ``expedited`` (0.34+) asks for the
-            load ahead of queued work; the connector's loads already go through the
-            ready gate as soon as vLLM's stream passes their mark, so it is ignored."""
+            spec, or device pointers on 0.34+). ``expedited`` (0.33+) asks for the
+            load ahead of queued work (vLLM then waits on it within the step); the
+            connector's loads already go through the ready gate as soon as vLLM's
+            stream passes their mark, which is recorded here on work already queued,
+            so it is ignored and wait() cannot block on later work."""
             block_ids, first = self._gpu_side(dst_spec)
             if _SUBMIT_TRACE:
                 _submit_trace("submit_load", job_id, len(block_ids), len(src_spec.keys))
