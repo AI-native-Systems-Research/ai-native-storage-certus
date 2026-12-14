@@ -23,7 +23,14 @@ checkout of a tag is enough, e.g.
 
     git -C vllm worktree add --no-checkout /tmp/v035 v0.35.0
     git -C /tmp/v035 sparse-checkout set --no-cone 'vllm/v1/kv_offload/' \\
-        'vllm/v1/kv_hints/' 'vllm/v1/metrics/' 'vllm/utils/' && git -C /tmp/v035 checkout v0.35.0
+        'vllm/v1/kv_hints/' 'vllm/v1/metrics/' 'vllm/utils/' \\
+        'vllm/distributed/kv_transfer/kv_connector/v1/offloading/' \\
+        '/vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py' \\
+        '/vllm/v1/kv_cache_layout.py' && git -C /tmp/v035 checkout v0.35.0
+
+The last three paths are what ``compat``'s capability probes read (the
+offloading scheduler's source and the KV-layout module); without them the probe
+check reports a false disagreement.
 
 Blocks-per-chunk > 1 allocates GPU scratch through libcudart; those cases are
 skipped when it cannot be loaded. Exits non-zero if any check fails.
@@ -153,8 +160,23 @@ def main() -> int:
                      "TransferResult"):
             assert syms[name] is getattr(base, name), f"{name} resolved elsewhere"
 
+    # The capability probes must read this release's real interface the way the
+    # version table describes it; a disagreement is a wrong probe or a wrong table row.
+    def probes():
+        probed = compat.probe_caps()
+        table = compat.caps_for((major, minor))
+        unanswered = sorted(n for n in compat.PROBES if probed[n] is None)
+        assert not unanswered, f"probes could not answer: {unanswered}"
+        wrong = {n: (probed[n], getattr(table, n)) for n in compat.PROBES
+                 if probed[n] != getattr(table, n)}
+        assert not wrong, f"probe != table (probed, table): {wrong}"
+        caps = compat.detect_caps((major, minor), probe=True)
+        assert caps == table, "detect_caps differs from the table on a matching release"
+        assert all(compat.CAPS_SOURCE[n] == "probe" for n in compat.PROBES)
+
     _check("version detected and supported", detection)
     _check("import ladder resolves vLLM's own classes", ladder)
+    _check(f"capability probes agree with the version table ({len(compat.PROBES)} probed)", probes)
 
     # ── manager ──
     def manager_class():

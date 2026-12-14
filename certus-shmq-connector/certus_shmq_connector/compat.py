@@ -200,20 +200,16 @@ FEATURES: dict[str, "callable"] = {
     # ``(num_blocks, page_size_bytes)`` int8 tensors + per-group refs) rather than
     # the raw kv_caches object ``get_handlers`` used to get.
     "canonical_kv_caches": lambda v: v >= (0, 26),
-    # ── 0.30 ──
-    # 0.30 added ``OffloadingConfig.kv_cache_layout`` (the resolved ``KVCacheLayout``
-    # enum NAME, e.g. "LBHNC", from ``vllm_config.cache_config.kv_cache_layout``) and
-    # a companion ``canonical_layout: bool``. Verified against real 0.30 source
-    # (vllm/v1/kv_offload/config.py; distributed/.../offloading/config.py:287). The
-    # ``kv_cache_layout_name`` adapter reads this off the config when the flag is set
-    # and returns None otherwise, so the connector can record/inspect the offload
-    # layout on 0.30 without touching the field on versions that lack it. Threshold
-    # is deliberately conservative at (0, 30): only 0.30 source was available, and
-    # reading the field on an older release that happened to predate it would raise —
-    # gating at 0.30 fails safe (falls back to None). The material 0.30 *tiering*
+    # ── 0.29 / 0.30 ──
+    # ``OffloadingConfig.kv_cache_layout`` (the resolved ``KVCacheLayout`` enum NAME,
+    # e.g. "LBHNC", from ``vllm_config.cache_config.kv_cache_layout``) and a companion
+    # ``canonical_layout: bool``. The ``kv_cache_layout_name`` adapter reads this off
+    # the config when the flag is set and returns None otherwise. The floor was 0.30
+    # (only 0.30 source was available); the ``kvcache_layout_field`` probe found the
+    # field at v0.29.0 (vllm/v1/kv_offload/config.py), so it is 0.29. The material 0.30 *tiering*
     # deltas are intentionally NOT represented here (this connector is a top-level
     # OffloadingSpec, not a SecondaryTierManager) — see vllm-offloading-interface-v030.yaml.
-    "kvcache_layout_field": lambda v: v >= (0, 30),  # verified @0.30 (present); conservative floor
+    "kvcache_layout_field": lambda v: v >= (0, 29),  # verified @0.29.0, @0.30 (present); found by the probe
     # 0.29 (PR #51718) replaced the per-connector cross-layer opt-in with one
     # model-wide ``KVCacheLayout`` (LBHNC, BLHNC, ...), resolved from
     # VLLM_KV_CACHE_LAYOUT, else the connector class's
@@ -283,7 +279,171 @@ def caps_for(v: tuple[int, int]) -> Caps:
     return Caps(**{name: bool(pred(v)) for name, pred in FEATURES.items()})
 
 
-CAPS: Caps = caps_for(VERSION)
+# ── capability probes ──────────────────────────────────────────────────────
+#
+# Gate on what the installed vLLM HAS, not on its version number. Each probe
+# inspects the real interface (a parameter, method, field or class) or, for
+# behavior, the scheduler source that creates it, and returns True / False, or
+# None when it cannot tell. CAPS takes the probe's answer; FEATURES (the version
+# table) is only the fallback for a probe that returns None, and the source of
+# every flag when there is no real vLLM to probe (unit tests' fakes, the matrix
+# printer) or CERTUS_VLLM_VERSION pins a row. A probe that disagrees with the
+# table is logged once: that is how a new vLLM release announces itself.
+#
+# Not probed (no interface marks them), so always from the table:
+#   kv_caches_tensors_attr, kv_cache_group_attrs   runtime object shape (true on
+#       every supported version)
+#   needs_disable_hybrid_kv_cache_manager, needs_disable_async_scheduling
+#       engine requirements with no marker in vLLM's source (the async-scheduling
+#       assert only appears at 0.30; the requirement dates from 0.22)
+
+
+def _sig_has(fn, param: str) -> bool:
+    import inspect
+
+    return param in inspect.signature(fn).parameters
+
+
+def _module_attr(modpath: str, name: str):
+    import importlib
+
+    return getattr(importlib.import_module(modpath), name, None)
+
+
+def _module_exists(modpath: str) -> bool:
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec(modpath) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _dataclass_fields(cls) -> set[str]:
+    import dataclasses
+
+    if dataclasses.is_dataclass(cls):
+        return {f.name for f in dataclasses.fields(cls)}
+    return set(getattr(cls, "__annotations__", {}))
+
+
+# The OffloadingConnector's scheduler module, newest location first.
+_SCHEDULER_MODULES = (
+    "vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler",  # 0.26+
+    "vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector",  # <=0.24
+)
+
+
+def _scheduler_source() -> str | None:
+    """The offloading scheduler's source text, read from its files (no import).
+    Every candidate that exists is read: from 0.26 ``offloading_connector`` is a
+    re-export shim and the scheduler is ``offloading.scheduler``, so stopping at
+    the first file found would search the shim alone."""
+    import importlib.util
+
+    sources = []
+    for modpath in _SCHEDULER_MODULES:
+        try:
+            spec = importlib.util.find_spec(modpath)
+        except (ImportError, ValueError):
+            continue
+        if spec is not None and spec.origin and os.path.isfile(spec.origin):
+            with open(spec.origin, encoding="utf-8") as f:
+                sources.append(f.read())
+    return "\n".join(sources) if sources else None
+
+
+def _probe_touch_called():
+    src = _scheduler_source()
+    return None if src is None else "self.manager.touch(" in src
+
+
+_B = "vllm.v1.kv_offload.base"
+PROBES: dict[str, "callable"] = {
+    "req_context_arg": lambda: _sig_has(_load_vllm_symbols()["OffloadingManager"].lookup, "req_context"),
+    "transfer_result_has_type": lambda: "transfer_type" in _dataclass_fields(_load_vllm_symbols()["TransferResult"]),
+    "has_on_new_request": lambda: hasattr(_load_vllm_symbols()["OffloadingManager"], "on_new_request"),
+    "worker_split_submit": lambda: hasattr(_module_attr(_B, "OffloadingWorker"), "submit_load"),
+    "spec_config_object": lambda: not _sig_has(_load_vllm_symbols()["OffloadingSpec"].__init__, "kv_cache_config"),
+    "lookup_returns_enum": lambda: _module_attr(_B, "LookupResult") is not None,
+    "canonical_kv_caches": lambda: _module_attr(_B, "CanonicalKVCaches") is not None,
+    "kvcache_layout_field": lambda: "kv_cache_layout"
+    in _dataclass_fields(_module_attr("vllm.v1.kv_offload.config", "OffloadingConfig") or object),
+    "kvcache_layout_enum": lambda: _module_exists("vllm.v1.kv_cache_layout"),
+    "submit_load_expedited": lambda: (w := _module_attr(_B, "OffloadingWorker")) is not None
+    and _sig_has(w.submit_load, "expedited"),
+    "device_pointers_submit": lambda: _module_attr(_B, "DevicePointers") is not None,
+    "manager_touch_called": _probe_touch_called,
+    "store_trigger_kwarg": lambda: _sig_has(_load_vllm_symbols()["OffloadingManager"].prepare_store, "trigger"),
+}
+
+
+# Flags with no probe (see the list at the top of this section); always from the
+# table. Every FEATURES name is in PROBES or here (tests assert it).
+UNPROBED = frozenset({
+    "kv_caches_tensors_attr",
+    "kv_cache_group_attrs",
+    "needs_disable_hybrid_kv_cache_manager",
+    "needs_disable_async_scheduling",
+})
+
+
+def probe_caps() -> dict[str, bool | None]:
+    """Probe each capability against the importable vLLM. None = could not tell
+    (no probe for it, or the probe failed)."""
+    out: dict[str, bool | None] = {}
+    for name in FEATURES:
+        probe = PROBES.get(name)
+        try:
+            out[name] = None if probe is None else bool(probe())
+        except Exception:  # noqa: BLE001 - an unanswerable probe falls back to the table
+            out[name] = None
+    return out
+
+
+def _real_vllm_installed() -> bool:
+    try:
+        _dist_version("vllm")
+        return True
+    except PackageNotFoundError:
+        return False
+
+
+# Where each CAPS flag came from: "probe", "table" (probe returned None) or
+# "table-only" (not probing: fakes, matrix printer, or CERTUS_VLLM_VERSION).
+CAPS_SOURCE: dict[str, str] = {}
+
+
+def detect_caps(v: tuple[int, int] = VERSION, *, probe: bool | None = None) -> Caps:
+    """The capability set the connector runs with: probed from the installed vLLM,
+    falling back per flag to the version table (see the probes section above)."""
+    table = caps_for(v)
+    if probe is None:
+        probe = _real_vllm_installed() and not os.environ.get("CERTUS_VLLM_VERSION")
+    CAPS_SOURCE.clear()
+    if not probe:
+        CAPS_SOURCE.update(dict.fromkeys(FEATURES, "table-only"))
+        return table
+    values = {}
+    for name, found in probe_caps().items():
+        expected = getattr(table, name)
+        if found is None:
+            values[name], CAPS_SOURCE[name] = expected, "table"
+            continue
+        values[name], CAPS_SOURCE[name] = found, "probe"
+        if found != expected:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "certus-shmq-connector: capability %s probed %s on vLLM %d.%d, but the "
+                "version table says %s; using the probe. Update FEATURES in compat.py.",
+                name, found, v[0], v[1], expected,
+            )
+    return Caps(**values)
+
+
+# CAPS itself is resolved at the end of this module, once the import ladder the
+# probes use is defined.
 
 
 # ── import ladder (lazy) ─────────────────────────────────────────────────────
@@ -422,6 +582,11 @@ __all__ = [
     "FEATURES",
     "SUPPORTED_VERSIONS",
     "caps_for",
+    "detect_caps",
+    "probe_caps",
+    "PROBES",
+    "UNPROBED",
+    "CAPS_SOURCE",
     "VllmConfig",
     "KVCacheConfig",
     "LoadStoreSpec",
@@ -893,8 +1058,24 @@ def render_matrix() -> str:
         for v in SUPPORTED_VERSIONS:
             row += f"{'yes' if FEATURES[name](v) else '.':<8}"
         lines.append(row)
+    if _real_vllm_installed():
+        probed = probe_caps()
+        table = caps_for(VERSION)
+        lines += ["", f"probed on the installed vLLM ({VERSION[0]}.{VERSION[1]}): "
+                  "value (table value when it differs; '-' = not probed)"]
+        for name in names:
+            p = probed[name]
+            t = getattr(table, name)
+            shown = "-" if p is None else ("yes" if p else ".")
+            if p is not None and p != t:
+                shown += f"  (table: {'yes' if t else '.'})"
+            lines.append(name.ljust(col) + shown)
     return "\n".join(lines)
 
+
+
+# Resolved last: the probes use the import ladder defined above.
+CAPS: Caps = detect_caps(VERSION)
 
 if __name__ == "__main__":
     print(render_matrix())

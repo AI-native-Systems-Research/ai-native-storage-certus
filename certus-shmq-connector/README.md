@@ -96,10 +96,18 @@ With the default you see `LBHNC` and `KV 32 region(s)` instead (Llama-3-8B).
 ## Supported vLLM versions
 
 0.20, 0.22, 0.23, 0.24, 0.26, 0.29, 0.30, 0.34 and 0.35 (`certus_shmq_connector.compat`
-`SUPPORTED_VERSIONS`). One package serves all of them: `compat` detects the running vLLM and
-adapts to it, so the image build (`build_connector_container.sh <version>`) only picks the base
-image. `python -m certus_shmq_connector.compat` prints which interface change applies to which
-version.
+`SUPPORTED_VERSIONS`). One package serves all of them, so the image build
+(`build_connector_container.sh <version>`) only picks the base image.
+
+The connector branches on named capabilities (`compat.CAPS`), never on version numbers. Each
+capability is probed from the installed vLLM: a parameter, method, class or dataclass field, or,
+for the scheduler's `touch` calls, its source (`compat.PROBES`). The version table
+(`compat.FEATURES`) is used only where nothing can be probed: the unit tests' fake vLLM, and
+four flags no vLLM interface marks (`compat.UNPROBED`). When a probe disagrees with the table
+on a real install, the probe wins and a warning names the flag. That's how a new release shows
+up. `python -m certus_shmq_connector.compat` prints the table and, on a real install, the
+probed values. `tests/real_vllm_check.py` checks that every probe agrees with the table on a
+release's real source.
 
 What changed for the connector in the newer releases:
 

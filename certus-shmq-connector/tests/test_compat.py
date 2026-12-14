@@ -169,20 +169,20 @@ def test_on_new_request_from_0_23(version, expected):
         ((0, 23), False),
         ((0, 24), False),
         ((0, 26), False),
-        ((0, 29), False),  # 0.29 shares the 0.26 base surface; layout field is 0.30
-        ((0, 30), True),   # 0.30 added OffloadingConfig.kv_cache_layout
+        ((0, 29), True),   # OffloadingConfig.kv_cache_layout is in v0.29.0 (found by the probe)
+        ((0, 30), True),
     ],
 )
-def test_kvcache_layout_field_from_0_30(version, expected):
+def test_kvcache_layout_field_from_0_29(version, expected):
     # 0.30 added OffloadingConfig.kv_cache_layout (resolved KVCacheLayout name).
     # The threshold is a conservative (0, 30) floor (only 0.30 source was verified);
     # pin it so a matrix edit that moves it is caught.
     assert compat.caps_for(version).kvcache_layout_field is expected
 
 
-def test_kv_cache_layout_name_reads_field_on_0_30(monkeypatch):
-    # On a 0.30 caps set the adapter returns the config's kv_cache_layout name;
-    # on ≤0.29 it returns None without touching the field (gated by CAPS).
+def test_kv_cache_layout_name_reads_field_from_0_29(monkeypatch):
+    # On a 0.29+ caps set the adapter returns the config's kv_cache_layout name;
+    # on ≤0.26 it returns None without touching the field (gated by CAPS).
     from dataclasses import make_dataclass
 
     Config = make_dataclass(
@@ -194,8 +194,11 @@ def test_kv_cache_layout_name_reads_field_on_0_30(monkeypatch):
     monkeypatch.setattr(compat, "CAPS", compat.caps_for((0, 30)))
     assert compat.kv_cache_layout_name(cfg) == "LBHNC"
 
-    # ≤0.29: flag off → None even if a field happens to be present.
     monkeypatch.setattr(compat, "CAPS", compat.caps_for((0, 29)))
+    assert compat.kv_cache_layout_name(cfg) == "LBHNC"
+
+    # ≤0.26: flag off → None even if a field happens to be present.
+    monkeypatch.setattr(compat, "CAPS", compat.caps_for((0, 26)))
     assert compat.kv_cache_layout_name(cfg) is None
 
 
