@@ -189,7 +189,9 @@ if __name__ == "__main__":
         engine_kwargs["hf_overrides"] = _yarn
 
     # Base sampling params; per-turn max_tokens comes from each span in run_otel.
-    sp = SamplingParams(temperature=0.7, top_p=0.95, max_tokens=256)
+    # Greedy + fixed seed by default (TEMPERATURE / SEED, see run_multiturn_common).
+    sp = common.make_sampling_params(SamplingParams, 256)
+    common.apply_engine_seed(engine_kwargs)
 
     # Tag each conversation with a stable KV-offload session_id (GLOBAL index +1
     # so ids stay unique across DP replicas sharing one server; +1 keeps conv 0

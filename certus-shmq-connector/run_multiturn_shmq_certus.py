@@ -75,6 +75,10 @@ if __name__ == "__main__":
     SHM_PATH = os.environ.get("SHM_PATH", "/dev/shm/certus-shmq")
     MAX_MODEL_LEN = int(os.environ.get("MAX_MODEL_LEN", 8192))
     OUTPUT_TOKENS = int(os.environ.get("OUTPUT_TOKENS", 150))
+    # GPU KV cache block size in tokens (unset = vLLM's default: 16 up to 0.34, 64
+    # from 0.35). The connector stores one GPU block per Certus key by default, so
+    # this also sets the Certus entry size; pin it to compare versions like for like.
+    BLOCK_SIZE = int(os.environ["BLOCK_SIZE"]) if os.environ.get("BLOCK_SIZE", "").strip() else None
     MAX_NUM_SEQS = int(os.environ.get("MAX_NUM_SEQS", 64))
     # ACTIVE_SESSIONS — WORKLOAD_MODE=async only. >0 = closed loop: keep this many
     # conversations active, admitting the next as one finishes (steady-state
@@ -257,6 +261,7 @@ if __name__ == "__main__":
         # Default "auto" = same as model dtype (fp16 here).
         kv_cache_dtype=os.environ.get("KV_CACHE_DTYPE", "auto"),
         kv_transfer_config=KV_CONFIG,
+        **({"block_size": BLOCK_SIZE} if BLOCK_SIZE is not None else {}),
         # Enabling stats surfaces vLLM's periodic engine stats, including the
         # OffloadingConnector's KVConnectorStats (per-interval blocks/tokens
         # loaded and stored over the KV-offload API), and registers the vllm:
@@ -266,7 +271,9 @@ if __name__ == "__main__":
         **_engine_kwargs,
     )
 
-    sp = SamplingParams(temperature=0.7, top_p=0.95, max_tokens=OUTPUT_TOKENS)
+    # Greedy + fixed seed by default (TEMPERATURE / SEED, see run_multiturn_common).
+    sp = common.make_sampling_params(SamplingParams, OUTPUT_TOKENS)
+    common.apply_engine_seed(engine_kwargs)
 
     print("Running across ", TENSOR_PARALLEL_SIZE, " GPUs")
 
