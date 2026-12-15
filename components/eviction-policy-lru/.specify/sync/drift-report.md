@@ -1,11 +1,15 @@
 ---
 spec_sync_component: eviction-policy-lru
 spec_sync_drift_status: clean
-spec_sync_synced_at: 2026-11-11T21:15:19Z
-spec_sync_git_commit: adacb8ce1
-spec_sync_inputs_sha256: 02dd3d18b34daf9eeaa8ab2a89d9f8b87e25f20b675ae29640d4a38a7738c6f9
+spec_sync_synced_at: 2026-11-30T23:12:19Z
+spec_sync_git_commit: 4e34b72ec
+spec_sync_inputs_sha256: 4dec08da56c29be540a388c9f330881f24d5004dd3e1a717a5d8cb7b094c2d32
 spec_sync_hash_tool: scripts/spec-sync-hash.sh
 ---
+> **Sync 2026-11-30 (branch `fix/lru-stale-handle-range`, on unstable `4e34b72ec`) — FR-010 drift found and fixed in code.** The previous stamp was re-verified fresh: the hash at `origin/unstable` equals it. FR-010 was recorded `aligned` on the `active`-flag guard, but that guard could only protect a slot that still exists. `clear_pool` calls `LruList::clear`, which empties `nodes`, so every handle issued before it names an index past the end, and `move_to_back` (also reached by `touch` and `batch_touch`) and `remove` indexed `nodes[idx]` unchecked and panicked. This was found by the BLIS model's differential test against this crate (sim/certus-blis/policy/difftest), which had to avoid replaying such handles for lru only. Fix: a range check before the `active` check in both (`src/lru_list.rs:80-82`, `:135-137`), as `eviction-policy-optimized` already has (its FR-012). Regression tests: `lru_list::tests::handles_from_before_clear_are_silent_no_ops` and `tests::handles_from_before_clear_pool_are_silent_no_ops` (touch, remove and batch_touch after clear_pool). Both fail with the panic without the fix. Spec: FR-010 now names the clear_pool case, and the Implementation Notes bullet on the `active` flag mentions the range check. No signature, error variant or ordering changed. Recorded only, not proposed: a handle whose slot was reused after its key was removed or its pool cleared acts on the slot's new occupant. Handles carry no generation, in this crate and in `eviction-policy-optimized` alike, and FR-010 does not cover a reused slot. `cargo test`, `cargo fmt --check`, `cargo doc` and `cargo clippy --all-targets --no-deps -D warnings` pass for this crate. Clippy over its dependencies fails on a pre-existing `duration_suboptimal_units` lint in `interfaces/src/iremote_lookup.rs:89` under rustc 1.96, a file untouched here.
+>
+> **Status: clean.**
+
 > **Re-stamp 2026-11-11 (branch `copilot/fix-dispatcher-lba-issues`, on unstable).** Transitive only: this component's own `src/` and `specs/` are as unstable has them (its previous stamp was re-verified fresh in a clean worktree of `unstable`). Its digest moves because `components/interfaces` changed: one doc comment on `FormatParams::metadata_region_size`, which documents the partitioned extent-manager layout (see the extent-manager, dispatcher and dispatcher-p2p syncs of the same date). This component's `src/` does not reference `FormatParams`, `metadata_region_size` or `data_base_lba` (checked by grep). No analysis below changes.
 
 > **Re-stamp 2026-11-05 (branch `certus-host-setup`, on unstable `bb0c9b9c`).** Transitive only: this component's own `src/` and `specs/` are as unstable has them (its previous stamp was re-verified against `git archive origin/unstable`); its digest moves because `components/interfaces` changed (`ISPDKEnv::init_with_allowed`, added for the two-process drive race; see the spdk-env and interfaces syncs of the same date). This component does not implement `ISPDKEnv`. No analysis below changes.

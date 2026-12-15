@@ -72,7 +72,14 @@ impl LruList {
     }
 
     /// Move an existing node to the back (most recently used).
+    ///
+    /// Silent no-op for a stale handle (FR-010). The range check comes FIRST: the `active` flag
+    /// can only guard a slot that still exists, and `clear` discards the slots, so after a
+    /// `clear` every handle the list ever issued names a slot past the end.
     pub(crate) fn move_to_back(&mut self, idx: u32) {
+        if idx as usize >= self.nodes.len() {
+            return;
+        }
         if !self.nodes[idx as usize].active {
             return;
         }
@@ -122,8 +129,12 @@ impl LruList {
         result
     }
 
-    /// Remove a node by index. Idempotent for already-removed nodes.
+    /// Remove a node by index. Idempotent for already-removed nodes, and for a handle whose slot
+    /// no longer exists at all (FR-010) — same range-check-first reason as `move_to_back`.
     pub(crate) fn remove(&mut self, idx: u32) {
+        if idx as usize >= self.nodes.len() {
+            return;
+        }
         if !self.nodes[idx as usize].active {
             return;
         }
@@ -266,6 +277,27 @@ mod tests {
         assert_eq!(lru.len(), 2);
         lru.pop_front();
         assert_eq!(lru.len(), 1);
+    }
+
+    #[test]
+    fn handles_from_before_clear_are_silent_no_ops() {
+        // Regression: `clear` empties `nodes`, so a handle issued before it names a slot past
+        // the end; `move_to_back` and `remove` indexed it unchecked and panicked.
+        let mut lru = LruList::new();
+        let a = lru.push_back(1);
+        let b = lru.push_back(2);
+        let c = lru.push_back(3);
+        lru.clear();
+        lru.move_to_back(c);
+        lru.remove(b);
+        lru.move_to_back(a);
+        lru.remove(c);
+        assert_eq!(lru.len(), 0);
+        assert_eq!(lru.pop_front(), None);
+        // The list is unharmed: it still inserts, orders and pops.
+        lru.push_back(10);
+        lru.push_back(11);
+        assert_eq!(lru.peek_front_n(2), vec![10, 11]);
     }
 
     #[test]

@@ -316,6 +316,27 @@ mod tests {
     }
 
     #[test]
+    fn handles_from_before_clear_pool_are_silent_no_ops() {
+        // FR-010 regression: clear_pool discards the pool's node slots, so a handle tracked before
+        // it names a slot past the end. touch, batch_touch and remove must ignore it, not panic.
+        let comp = setup();
+        let ep: std::sync::Arc<dyn IEvictionPolicy + Send + Sync> =
+            query_interface!(comp, IEvictionPolicy).unwrap();
+        let pool = ep.create_pool();
+        let old: Vec<_> = (0..4)
+            .map(|k| ep.track(pool, k, BlockSemantics::default()).unwrap())
+            .collect();
+        ep.clear_pool(pool);
+        assert!(ep.touch(old[3]).is_ok());
+        assert!(ep.remove(old[2]).is_ok());
+        assert!(ep.batch_touch(&old).is_ok());
+        assert_eq!(ep.len(pool), 0);
+        // The pool still works afterwards.
+        ep.track(pool, 50, BlockSemantics::default()).unwrap();
+        assert_eq!(ep.identify_next_to_evict(pool), Some(50));
+    }
+
+    #[test]
     fn clear_pool_resets() {
         let comp = setup();
         let ep: std::sync::Arc<dyn IEvictionPolicy + Send + Sync> =
