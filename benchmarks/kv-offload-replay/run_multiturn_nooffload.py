@@ -87,7 +87,9 @@ if __name__ == "__main__":
         **_mfu_kwargs,
     )
 
-    sp = SamplingParams(temperature=0.7, top_p=0.95, max_tokens=OUTPUT_TOKENS)
+    # Greedy + fixed seed by default (TEMPERATURE / SEED, see run_multiturn_common).
+    sp = common.make_sampling_params(SamplingParams, OUTPUT_TOKENS)
+    common.apply_engine_seed(engine_kwargs)
 
     if WORKLOAD_MODE == "async":
         # No kv_transfer_config here (GPU-only baseline); the async model is the

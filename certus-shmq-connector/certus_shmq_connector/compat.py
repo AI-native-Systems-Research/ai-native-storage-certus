@@ -22,7 +22,8 @@ Three techniques, each handling a different kind of change:
    touching vLLM's shapes directly. Each version branch lives in exactly one
    place.
 
-Supported (built + smoke-tested) versions: 0.20, 0.22, 0.23, 0.24, 0.26, 0.29, 0.30.
+Supported (built + smoke-tested) versions: 0.20, 0.22, 0.23, 0.24, 0.26, 0.29, 0.30, 0.34,
+0.35.
 Values in the matrix are seeded from the 0.20 baseline; each is confirmed or corrected
 as the version walk builds and smoke-tests that release. Entries still awaiting
 empirical confirmation on a given version are marked ``# TODO(verify @0.xx)``.
@@ -36,6 +37,30 @@ gained ``kv_cache_layout``). The material 0.30 *tiering* changes (backpressure d
 ParentManager, serve_external_requests(parent), kvcr tier) are NOT gated here because
 this connector is a top-level OffloadingSpec, not a SecondaryTierManager — see
 knowledge/contracts/vllm-offloading-interface-v030.yaml.
+
+0.34 note: first written against vLLM main at 0fda86a35419 (1,043 commits past
+v0.34.0rc0, an ancestor of v0.35.0) and re-checked against the v0.34.0 tag. Two deltas
+reach the connector. The worker's ``submit_store`` / ``submit_load`` receive resolved
+``DevicePointers`` instead of a ``GPULoadStoreSpec`` (``device_pointers_submit``, exact
+at v0.34.0: v0.33.0 still passes the spec; ``gpu_blocks_from_device_pointers`` recovers
+the block ids the transport sends). ``OffloadingManager.touch`` is gone from the base;
+the scheduler had already stopped calling it at 0.31 (``manager_touch_called``), so
+certus's LRU is refreshed only by lookups and loads. ``submit_load``'s ``expedited``
+flag dates from 0.33 (``submit_load_expedited``).
+
+0.35 note: verified against the v0.35.0 tag (4cc0dd4cb9). ``prepare_store`` /
+``complete_store`` gain a REQUIRED keyword-only ``trigger: StoreTrigger`` (ON_COMPUTE /
+ON_HANDOFF) that the scheduler always passes (``store_trigger_kwarg``); the manager's
+superset signature (``*, trigger=None``) serves every version, and certus stores the
+same bytes whatever the trigger. Everything else 0.35 adds has a base default the
+connector inherits: ``PrepareStoreOutput.keys_to_retry`` (default empty: certus stores
+all or nothing), ``OffloadingWorker.start_deferred_setup`` / ``is_ready`` (no deferred
+setup), ``OffloadingSpec.async_init`` (False) and ``access_mode`` (from extra_config).
+Many base dataclasses (``ReqContext``, ``TransferResult``, ``PrepareStoreOutput``,
+``OffloadingEvent``...) became ``slots=True``; the connector sets no ad-hoc attributes
+on them. With an LHBNC KV layout, 0.35's worker registers one canonical tensor per
+attention head (``page // num_heads`` rows), so a block spans L*H regions; the
+DevicePointers adapter and the transport handle that like any other region count.
 """
 
 from __future__ import annotations
@@ -54,6 +79,8 @@ SUPPORTED_VERSIONS: tuple[tuple[int, int], ...] = (
     (0, 26),
     (0, 29),
     (0, 30),
+    (0, 34),
+    (0, 35),
 )
 
 
@@ -173,20 +200,16 @@ FEATURES: dict[str, "callable"] = {
     # ``(num_blocks, page_size_bytes)`` int8 tensors + per-group refs) rather than
     # the raw kv_caches object ``get_handlers`` used to get.
     "canonical_kv_caches": lambda v: v >= (0, 26),
-    # ── 0.30 ──
-    # 0.30 added ``OffloadingConfig.kv_cache_layout`` (the resolved ``KVCacheLayout``
-    # enum NAME, e.g. "LBHNC", from ``vllm_config.cache_config.kv_cache_layout``) and
-    # a companion ``canonical_layout: bool``. Verified against real 0.30 source
-    # (vllm/v1/kv_offload/config.py; distributed/.../offloading/config.py:287). The
-    # ``kv_cache_layout_name`` adapter reads this off the config when the flag is set
-    # and returns None otherwise, so the connector can record/inspect the offload
-    # layout on 0.30 without touching the field on versions that lack it. Threshold
-    # is deliberately conservative at (0, 30): only 0.30 source was available, and
-    # reading the field on an older release that happened to predate it would raise —
-    # gating at 0.30 fails safe (falls back to None). The material 0.30 *tiering*
+    # ── 0.29 / 0.30 ──
+    # ``OffloadingConfig.kv_cache_layout`` (the resolved ``KVCacheLayout`` enum NAME,
+    # e.g. "LBHNC", from ``vllm_config.cache_config.kv_cache_layout``) and a companion
+    # ``canonical_layout: bool``. The ``kv_cache_layout_name`` adapter reads this off
+    # the config when the flag is set and returns None otherwise. The floor was 0.30
+    # (only 0.30 source was available); the ``kvcache_layout_field`` probe found the
+    # field at v0.29.0 (vllm/v1/kv_offload/config.py), so it is 0.29. The material 0.30 *tiering*
     # deltas are intentionally NOT represented here (this connector is a top-level
     # OffloadingSpec, not a SecondaryTierManager) — see vllm-offloading-interface-v030.yaml.
-    "kvcache_layout_field": lambda v: v >= (0, 30),  # verified @0.30 (present); conservative floor
+    "kvcache_layout_field": lambda v: v >= (0, 29),  # verified @0.29.0, @0.30 (present); found by the probe
     # 0.29 (PR #51718) replaced the per-connector cross-layer opt-in with one
     # model-wide ``KVCacheLayout`` (LBHNC, BLHNC, ...), resolved from
     # VLLM_KV_CACHE_LAYOUT, else the connector class's
@@ -195,6 +218,38 @@ FEATURES: dict[str, "callable"] = {
     # 0.29 that hook took legacy names ("HND"/"NHD") and block-outermost layouts
     # did not exist, so CERTUS_KV_CACHE_LAYOUT=BLHNC needs 0.29 or later.
     "kvcache_layout_enum": lambda v: v >= (0, 29),  # verified @0.30 (vllm/v1/kv_cache_layout.py)
+    # 0.33 added ``expedited: bool = False`` to ``OffloadingWorker.submit_load``;
+    # the scheduler's synchronous loads pass ``expedited=True`` by keyword. The
+    # worker accepts it on every version (superset signature) and ignores it: loads
+    # already start as soon as vLLM's stream passes their mark. Declarative.
+    # Verified @0.32 (absent), @0.33 (offloading/worker.py passes it).
+    "submit_load_expedited": lambda v: v >= (0, 33),
+    # ── 0.34 ──
+    # The worker's ``submit_store(job_id, device_ptrs, dst_spec)`` and
+    # ``submit_load(job_id, src_spec, device_ptrs, expedited=False)`` receive
+    # ``DevicePointers`` (pointer and size arrays per group x data_ref x block, plus
+    # per-group block counts and logical block offsets) where 0.26-0.30 passed a
+    # ``GPULoadStoreSpec``. The worker detects the shape at run time; this flag
+    # records where it starts. Verified @0.33.0 (worker.py passes the spec),
+    # @0.34.0 and @0.35.0 (resolve_device_pointers), so the floor is exact.
+    "device_pointers_submit": lambda v: v >= (0, 34),
+    # The OffloadingConnector scheduler calls ``OffloadingManager.touch`` on every
+    # lookup pass up to 0.30; from 0.31 (upstream PR #51787) it never calls it, and
+    # at 0.34 the method is gone from the base. Declarative: the manager keeps
+    # ``touch`` for older versions, and from 0.31 its fused TouchCheck (LRU refresh
+    # plus the lookup cache fill) does not run, so lookups go to the commit-group
+    # Check. Verified @0.30.0 (3 calls in offloading/scheduler.py), @0.31.0,
+    # @0.32.0, @0.33.0 (none; base still defines touch), @0.34.0, @0.35.0 (gone).
+    "manager_touch_called": lambda v: v < (0, 31),
+    # ── 0.35 ──
+    # ``OffloadingManager.prepare_store(keys, req_context, *, trigger)`` and
+    # ``complete_store(keys, req_context, *, trigger, success=True)`` take a
+    # REQUIRED keyword-only ``StoreTrigger`` (ON_COMPUTE: the chunks are complete;
+    # ON_HANDOFF: a recurrent state block about to be reused). The scheduler always
+    # passes it by keyword. Declarative: the manager's superset signature takes
+    # ``*, trigger=None`` on every version and certus stores the same way for both.
+    # Verified @0.34.0 (absent), @0.35.0 (base.py, offloading/scheduler.py).
+    "store_trigger_kwarg": lambda v: v >= (0, 35),
 }
 
 
@@ -213,6 +268,10 @@ class Caps:
     canonical_kv_caches: bool
     kvcache_layout_field: bool
     kvcache_layout_enum: bool
+    submit_load_expedited: bool
+    device_pointers_submit: bool
+    manager_touch_called: bool
+    store_trigger_kwarg: bool
 
 
 def caps_for(v: tuple[int, int]) -> Caps:
@@ -220,7 +279,171 @@ def caps_for(v: tuple[int, int]) -> Caps:
     return Caps(**{name: bool(pred(v)) for name, pred in FEATURES.items()})
 
 
-CAPS: Caps = caps_for(VERSION)
+# ── capability probes ──────────────────────────────────────────────────────
+#
+# Gate on what the installed vLLM HAS, not on its version number. Each probe
+# inspects the real interface (a parameter, method, field or class) or, for
+# behavior, the scheduler source that creates it, and returns True / False, or
+# None when it cannot tell. CAPS takes the probe's answer; FEATURES (the version
+# table) is only the fallback for a probe that returns None, and the source of
+# every flag when there is no real vLLM to probe (unit tests' fakes, the matrix
+# printer) or CERTUS_VLLM_VERSION pins a row. A probe that disagrees with the
+# table is logged once: that is how a new vLLM release announces itself.
+#
+# Not probed (no interface marks them), so always from the table:
+#   kv_caches_tensors_attr, kv_cache_group_attrs   runtime object shape (true on
+#       every supported version)
+#   needs_disable_hybrid_kv_cache_manager, needs_disable_async_scheduling
+#       engine requirements with no marker in vLLM's source (the async-scheduling
+#       assert only appears at 0.30; the requirement dates from 0.22)
+
+
+def _sig_has(fn, param: str) -> bool:
+    import inspect
+
+    return param in inspect.signature(fn).parameters
+
+
+def _module_attr(modpath: str, name: str):
+    import importlib
+
+    return getattr(importlib.import_module(modpath), name, None)
+
+
+def _module_exists(modpath: str) -> bool:
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec(modpath) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _dataclass_fields(cls) -> set[str]:
+    import dataclasses
+
+    if dataclasses.is_dataclass(cls):
+        return {f.name for f in dataclasses.fields(cls)}
+    return set(getattr(cls, "__annotations__", {}))
+
+
+# The OffloadingConnector's scheduler module, newest location first.
+_SCHEDULER_MODULES = (
+    "vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler",  # 0.26+
+    "vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector",  # <=0.24
+)
+
+
+def _scheduler_source() -> str | None:
+    """The offloading scheduler's source text, read from its files (no import).
+    Every candidate that exists is read: from 0.26 ``offloading_connector`` is a
+    re-export shim and the scheduler is ``offloading.scheduler``, so stopping at
+    the first file found would search the shim alone."""
+    import importlib.util
+
+    sources = []
+    for modpath in _SCHEDULER_MODULES:
+        try:
+            spec = importlib.util.find_spec(modpath)
+        except (ImportError, ValueError):
+            continue
+        if spec is not None and spec.origin and os.path.isfile(spec.origin):
+            with open(spec.origin, encoding="utf-8") as f:
+                sources.append(f.read())
+    return "\n".join(sources) if sources else None
+
+
+def _probe_touch_called():
+    src = _scheduler_source()
+    return None if src is None else "self.manager.touch(" in src
+
+
+_B = "vllm.v1.kv_offload.base"
+PROBES: dict[str, "callable"] = {
+    "req_context_arg": lambda: _sig_has(_load_vllm_symbols()["OffloadingManager"].lookup, "req_context"),
+    "transfer_result_has_type": lambda: "transfer_type" in _dataclass_fields(_load_vllm_symbols()["TransferResult"]),
+    "has_on_new_request": lambda: hasattr(_load_vllm_symbols()["OffloadingManager"], "on_new_request"),
+    "worker_split_submit": lambda: hasattr(_module_attr(_B, "OffloadingWorker"), "submit_load"),
+    "spec_config_object": lambda: not _sig_has(_load_vllm_symbols()["OffloadingSpec"].__init__, "kv_cache_config"),
+    "lookup_returns_enum": lambda: _module_attr(_B, "LookupResult") is not None,
+    "canonical_kv_caches": lambda: _module_attr(_B, "CanonicalKVCaches") is not None,
+    "kvcache_layout_field": lambda: "kv_cache_layout"
+    in _dataclass_fields(_module_attr("vllm.v1.kv_offload.config", "OffloadingConfig") or object),
+    "kvcache_layout_enum": lambda: _module_exists("vllm.v1.kv_cache_layout"),
+    "submit_load_expedited": lambda: (w := _module_attr(_B, "OffloadingWorker")) is not None
+    and _sig_has(w.submit_load, "expedited"),
+    "device_pointers_submit": lambda: _module_attr(_B, "DevicePointers") is not None,
+    "manager_touch_called": _probe_touch_called,
+    "store_trigger_kwarg": lambda: _sig_has(_load_vllm_symbols()["OffloadingManager"].prepare_store, "trigger"),
+}
+
+
+# Flags with no probe (see the list at the top of this section); always from the
+# table. Every FEATURES name is in PROBES or here (tests assert it).
+UNPROBED = frozenset({
+    "kv_caches_tensors_attr",
+    "kv_cache_group_attrs",
+    "needs_disable_hybrid_kv_cache_manager",
+    "needs_disable_async_scheduling",
+})
+
+
+def probe_caps() -> dict[str, bool | None]:
+    """Probe each capability against the importable vLLM. None = could not tell
+    (no probe for it, or the probe failed)."""
+    out: dict[str, bool | None] = {}
+    for name in FEATURES:
+        probe = PROBES.get(name)
+        try:
+            out[name] = None if probe is None else bool(probe())
+        except Exception:  # noqa: BLE001 - an unanswerable probe falls back to the table
+            out[name] = None
+    return out
+
+
+def _real_vllm_installed() -> bool:
+    try:
+        _dist_version("vllm")
+        return True
+    except PackageNotFoundError:
+        return False
+
+
+# Where each CAPS flag came from: "probe", "table" (probe returned None) or
+# "table-only" (not probing: fakes, matrix printer, or CERTUS_VLLM_VERSION).
+CAPS_SOURCE: dict[str, str] = {}
+
+
+def detect_caps(v: tuple[int, int] = VERSION, *, probe: bool | None = None) -> Caps:
+    """The capability set the connector runs with: probed from the installed vLLM,
+    falling back per flag to the version table (see the probes section above)."""
+    table = caps_for(v)
+    if probe is None:
+        probe = _real_vllm_installed() and not os.environ.get("CERTUS_VLLM_VERSION")
+    CAPS_SOURCE.clear()
+    if not probe:
+        CAPS_SOURCE.update(dict.fromkeys(FEATURES, "table-only"))
+        return table
+    values = {}
+    for name, found in probe_caps().items():
+        expected = getattr(table, name)
+        if found is None:
+            values[name], CAPS_SOURCE[name] = expected, "table"
+            continue
+        values[name], CAPS_SOURCE[name] = found, "probe"
+        if found != expected:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "certus-shmq-connector: capability %s probed %s on vLLM %d.%d, but the "
+                "version table says %s; using the probe. Update FEATURES in compat.py.",
+                name, found, v[0], v[1], expected,
+            )
+    return Caps(**values)
+
+
+# CAPS itself is resolved at the end of this module, once the import ladder the
+# probes use is defined.
 
 
 # ── import ladder (lazy) ─────────────────────────────────────────────────────
@@ -359,6 +582,11 @@ __all__ = [
     "FEATURES",
     "SUPPORTED_VERSIONS",
     "caps_for",
+    "detect_caps",
+    "probe_caps",
+    "PROBES",
+    "UNPROBED",
+    "CAPS_SOURCE",
     "VllmConfig",
     "KVCacheConfig",
     "LoadStoreSpec",
@@ -375,6 +603,8 @@ __all__ = [
     "block_bytes_from_offloading_config",
     "kv_cache_layout_name",
     "gpu_block_ids",
+    "gpu_blocks_from_device_pointers",
+    "is_device_pointers",
     "new_request_offloading_context",
     "lookup_result",
     "worker_base_class",
@@ -611,6 +841,104 @@ def gpu_first_block_index(load_store_spec) -> int:
     return int(indices[0])
 
 
+def is_device_pointers(spec) -> bool:
+    """True if ``spec`` is a 0.34+ ``DevicePointers`` rather than a
+    ``GPULoadStoreSpec``. Detected by shape, so a worker built on one version is
+    not mis-routed by a version-detection miss."""
+    return hasattr(spec, "ptrs") and hasattr(spec, "group_block_counts")
+
+
+def gpu_blocks_from_device_pointers(
+    device_ptrs, tensor_bases: list[tuple[int, int]]
+) -> tuple[list[int], int]:
+    """GPU block ids and the first block's index in the request, from 0.34+
+    ``DevicePointers``.
+
+    vLLM 0.34 resolves a transfer's GPU side to device pointers before the worker
+    sees it (``pointer_utils.resolve_device_pointers``: ``base + block_id *
+    row_stride`` per data_ref). The connector's transport addresses GPU memory as a
+    block id against each region's IPC handle, so the ids are recovered here: the
+    pointers of each data_ref are matched to the KV tensor (``tensor_bases``: the
+    ``(data_ptr, stride_bytes)`` pairs ``extract_gpu_ptrs`` returned) whose rows
+    hold them, and divided out by its stride. Every data_ref must give the same
+    ids, since one block spans all of them.
+
+    Vectorized: it runs on vLLM's step path, once per transfer, over blocks x
+    data_refs pointers (32 layers, or L*H with 0.35's per-head LHBNC tensors).
+
+    Returns ``(block_ids, first_block_index)``, the shapes ``gpu_block_ids`` and
+    ``gpu_first_block_index`` return for a ``GPULoadStoreSpec``.
+    """
+    import numpy as np
+
+    counts = [int(c) for c in device_ptrs.group_block_counts]
+    nonempty = [i for i, c in enumerate(counts) if c]
+    if len(nonempty) > 1:
+        raise ValueError(
+            f"Certus shmq connector supports one KV cache group; got {len(nonempty)} non-empty"
+        )
+    if not nonempty:
+        return [], 0
+    group = nonempty[0]
+    n = counts[group]
+    refs = [int(r) for r in device_ptrs.group_data_ref_counts]
+    n_refs = refs[group]
+    offset = sum(c * r for c, r in zip(counts[:group], refs[:group]))
+    all_ptrs = np.asarray(device_ptrs.ptrs, dtype=np.uint64)
+    ptrs = all_ptrs[offset : offset + n * n_refs]
+    if ptrs.size != n * n_refs:
+        raise ValueError(
+            f"DevicePointers holds {all_ptrs.size} pointers; group {group} needs "
+            f"{offset + n * n_refs}"
+        )
+    first = int(device_ptrs.block_indices[group]) if len(device_ptrs.block_indices) else 0
+    if n_refs == 0:
+        return [], first
+    # One row per data_ref, one column per block.
+    grid = ptrs.reshape(n_refs, n)
+    bases, strides = _tensors_for_pointers(grid[:, 0], tensor_bases)
+    below = grid < bases[:, None]
+    delta = grid - bases[:, None]  # wraps where ``below``; those are refused first
+    bad = below | (delta % strides[:, None] != 0)
+    if bad.any():
+        r, c = (int(x) for x in np.argwhere(bad)[0])
+        raise ValueError(
+            f"device pointer {int(grid[r, c]):#x} is not a block row of the KV tensor "
+            f"at {int(bases[r]):#x} (stride {int(strides[r])})"
+        )
+    ids = delta // strides[:, None]
+    if n_refs > 1:
+        differ = (ids != ids[0]).any(axis=1)
+        if differ.any():
+            r = int(np.argmax(differ))
+            raise ValueError(
+                f"data_ref {r} of group {group} addresses other blocks than data_ref 0"
+            )
+    return [int(b) for b in ids[0].tolist()], first
+
+
+def _tensors_for_pointers(ptrs, tensor_bases: list[tuple[int, int]]):
+    """Per pointer, the ``(data_ptr, stride_bytes)`` of the KV tensor whose rows
+    hold it: the one with the highest base at or below it. Returned as two uint64
+    arrays aligned with ``ptrs``."""
+    import numpy as np
+
+    if not tensor_bases:
+        raise ValueError(f"device pointer {int(ptrs[0]):#x} lies below every KV tensor")
+    order = sorted((int(b), int(s)) for b, s in tensor_bases)
+    sorted_bases = np.array([b for b, _ in order], dtype=np.uint64)
+    sorted_strides = np.array([s for _, s in order], dtype=np.int64)
+    idx = np.searchsorted(sorted_bases, ptrs, side="right") - 1
+    if (idx < 0).any():
+        p = int(ptrs[int(np.argmax(idx < 0))])
+        raise ValueError(f"device pointer {p:#x} lies below every KV tensor")
+    strides = sorted_strides[idx]
+    if (strides <= 0).any():
+        p = int(ptrs[int(np.argmax(strides <= 0))])
+        raise ValueError(f"device pointer {p:#x} lies below every KV tensor")
+    return sorted_bases[idx], strides.astype(np.uint64)
+
+
 def new_request_offloading_context():
     """Default per-request offloading context for ``OffloadingManager.on_new_request``
     (0.24+). Returns ``RequestOffloadingContext()`` — the BLOCK_LEVEL policy: offload
@@ -730,8 +1058,24 @@ def render_matrix() -> str:
         for v in SUPPORTED_VERSIONS:
             row += f"{'yes' if FEATURES[name](v) else '.':<8}"
         lines.append(row)
+    if _real_vllm_installed():
+        probed = probe_caps()
+        table = caps_for(VERSION)
+        lines += ["", f"probed on the installed vLLM ({VERSION[0]}.{VERSION[1]}): "
+                  "value (table value when it differs; '-' = not probed)"]
+        for name in names:
+            p = probed[name]
+            t = getattr(table, name)
+            shown = "-" if p is None else ("yes" if p else ".")
+            if p is not None and p != t:
+                shown += f"  (table: {'yes' if t else '.'})"
+            lines.append(name.ljust(col) + shown)
     return "\n".join(lines)
 
+
+
+# Resolved last: the probes use the import ladder defined above.
+CAPS: Caps = detect_caps(VERSION)
 
 if __name__ == "__main__":
     print(render_matrix())

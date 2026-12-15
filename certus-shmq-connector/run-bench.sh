@@ -161,9 +161,12 @@ store_flags=()
 podman() { command podman "${store_flags[@]}" "$@"; }
 
 # ── Preflight: GPU prerequisite ──
-if [[ ! -f /etc/cdi/nvidia.yaml ]]; then
+# podman reads CDI specs from both /etc/cdi and /var/run/cdi. setup-host.sh
+# writes the former; hosts whose nvidia-cdi-refresh service generates the spec
+# (e.g. node3) have only the latter.
+if [[ ! -f /etc/cdi/nvidia.yaml && ! -f /var/run/cdi/nvidia.yaml ]]; then
     cat >&2 <<EOF
-error: no CDI spec at /etc/cdi/nvidia.yaml — the NVIDIA container runtime is not
+error: no CDI spec at /etc/cdi/nvidia.yaml or /var/run/cdi/nvidia.yaml — the NVIDIA container runtime is not
        set up, so podman cannot pass a GPU into the container (vLLM needs one).
        Run the one-time host setup first:
 
@@ -376,6 +379,9 @@ exec command podman "${store_flags[@]}" run --rm \
     -e "NUM_CONVS=${NUM_CONVS}" \
     -e "MAX_ROUNDS=${MAX_ROUNDS}" \
     -e "OUTPUT_TOKENS=${OUTPUT_TOKENS:-150}" \
+    -e "TEMPERATURE=${TEMPERATURE:-}" \
+    -e "SEED=${SEED:-}" \
+    -e "BLOCK_SIZE=${BLOCK_SIZE:-}" \
     -e "MAX_MODEL_LEN=${MAX_MODEL_LEN:-8192}" \
     -e "MAX_NUM_SEQS=${MAX_NUM_SEQS:-64}" \
     -e "ACTIVE_SESSIONS=${ACTIVE_SESSIONS}" \

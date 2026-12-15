@@ -187,7 +187,7 @@ while errors after partial generation keep the partial conversation.
 | `--concurrency` | `8` | Max concurrent API requests |
 | `--max-tokens` | `16000` | Floor for max output tokens per conversation; auto-raised for high turn counts (capped at 64000) |
 | `--min-turns` | `2` | Floor for human-turn count (clamped to ≥ 2, the bench minimum) |
-| `--max-turns` | `40` | Ceiling for human-turn count (raise it — e.g. `75` — when `-m` is high, or Poisson draws pile up at the ceiling and the realized mean is capped) |
+| `--max-turns` | none | Optional ceiling for human-turn count; must be >= `-m` (the script refuses a ceiling below the mean, which would clamp every conversation to it) |
 | `--chunk-turns` | `12` | Max human turns generated per API call; longer conversations are stitched across multiple calls |
 | `--context-turns` | `3` | Recent human turns re-sent as context on each continuation call (larger = more coherent, more input tokens) |
 | `--seed` | `1234` | RNG seed for turn-count distribution, ids, and topic selection |

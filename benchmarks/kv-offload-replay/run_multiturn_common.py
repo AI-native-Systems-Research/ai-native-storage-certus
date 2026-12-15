@@ -190,6 +190,53 @@ def _int_env(name, default):
     return int(v) if v.strip() else default
 
 
+# ── Sampling: fixed by default, so runs are comparable ───────────────────────
+# Every replay driver appends the model's reply to the next turn's prompt, so a
+# sampled reply changes every later prompt: two runs (or two vLLM versions) would
+# replay different conversations. Default to greedy decoding with a fixed seed;
+# override with env:
+#   TEMPERATURE   sampling temperature                    (default 0 = greedy)
+#   SEED          vLLM engine + per-request sampler seed  (default 1234;
+#                 SEED=none leaves vLLM's own default)
+# Unset and empty (``NAME=`` from orchestrators that forward ${NAME:-}) both mean
+# the default.
+DEFAULT_TEMPERATURE = 0.0
+DEFAULT_SEED = 1234
+
+
+def sampling_seed():
+    """The fixed seed from SEED (default DEFAULT_SEED), or None for SEED=none."""
+    v = os.environ.get("SEED", "").strip()
+    if not v:
+        return DEFAULT_SEED
+    if v.lower() in ("none", "off"):
+        return None
+    return int(v)
+
+
+def sampling_temperature():
+    v = os.environ.get("TEMPERATURE", "").strip()
+    return float(v) if v else DEFAULT_TEMPERATURE
+
+
+def make_sampling_params(sampling_params_cls, max_tokens, top_p=0.95):
+    """SamplingParams with the run's temperature and seed, logged once."""
+    temperature, seed = sampling_temperature(), sampling_seed()
+    print(f"[run] sampling: temperature={temperature} top_p={top_p} "
+          f"max_tokens={max_tokens} seed={seed}", file=sys.stderr, flush=True)
+    return sampling_params_cls(
+        temperature=temperature, top_p=top_p, max_tokens=max_tokens, seed=seed
+    )
+
+
+def apply_engine_seed(engine_kwargs):
+    """Set the engine seed (SEED) in engine_kwargs unless SEED=none."""
+    seed = sampling_seed()
+    if seed is not None:
+        engine_kwargs["seed"] = seed
+    return engine_kwargs
+
+
 def _longdoc_params():
     """(doc_tokens, questions, num_docs, seed) for the long-doc-qa workload."""
     return (

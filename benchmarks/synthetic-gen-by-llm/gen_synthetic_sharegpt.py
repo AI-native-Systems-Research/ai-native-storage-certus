@@ -128,24 +128,34 @@ PRICING = {
 def poisson(rng: random.Random, lam: float) -> int:
     """Draw one Poisson(lam) sample using Knuth's algorithm (no numpy dependency).
 
-    Fine for the small means (turn counts) this tool uses.
+    Knuth's loop compares a running product of uniforms against exp(-lam), which
+    underflows to 0.0 for lam > ~745, so the loop would stop only when the product
+    itself underflows (~745 draws whatever lam is). A sum of independent Poissons is
+    Poisson with the summed mean, so large lam is drawn as a sum of chunks <= 500.
     """
     if lam <= 0:
         return 0
-    l = math.exp(-lam)
-    k = 0
-    p = 1.0
-    while True:
-        k += 1
-        p *= rng.random()
-        if p <= l:
-            return k - 1
+    total = 0
+    while lam > 0:
+        part = min(lam, 500.0)
+        lam -= part
+        l = math.exp(-part)
+        k = 0
+        p = 1.0
+        while True:
+            k += 1
+            p *= rng.random()
+            if p <= l:
+                total += k - 1
+                break
+    return total
 
 
-def draw_turn_counts(n: int, mean: float, lo: int, hi: int, seed: int) -> list[int]:
-    """N human-turn counts ~ Poisson(mean), each clamped to [lo, hi]."""
+def draw_turn_counts(n: int, mean: float, lo: int, hi: int | None, seed: int) -> list[int]:
+    """N human-turn counts ~ Poisson(mean), each clamped to [lo, hi] (hi None = no ceiling)."""
     rng = random.Random(seed)
-    return [max(lo, min(hi, poisson(rng, mean))) for _ in range(n)]
+    return [max(lo, poisson(rng, mean) if hi is None else min(hi, poisson(rng, mean)))
+            for _ in range(n)]
 
 
 def gen_id(rng: random.Random) -> str:
@@ -413,6 +423,11 @@ def print_stats(counts, turn_counts, model, elapsed):
 
 
 async def run(args) -> int:
+    if args.max_turns is not None and args.max_turns < args.mean_turns:
+        print(f"[gen] --max-turns {args.max_turns} is below -m {args.mean_turns:g}: every "
+              f"conversation would be clamped to {args.max_turns} turns. Raise --max-turns "
+              f"or omit it.", file=sys.stderr)
+        return 2
     turn_counts = draw_turn_counts(
         args.num_convs, args.mean_turns, args.min_turns, args.max_turns, args.seed)
 
@@ -533,8 +548,9 @@ def main() -> int:
     ap.add_argument("--min-turns", type=int, default=2,
                     help="floor for human-turn count (default: 2 — the bench "
                          "minimum; conversations with fewer are dropped by load_convs)")
-    ap.add_argument("--max-turns", type=int, default=40,
-                    help="ceiling for human-turn count (default: 40)")
+    ap.add_argument("--max-turns", type=int, default=None,
+                    help="ceiling for human-turn count (default: none). Must be >= -m: "
+                         "a ceiling below the mean would clamp every conversation to it")
     ap.add_argument("--chunk-turns", type=int, default=12,
                     help="max human turns generated per API call (default: 12); "
                          "conversations longer than this are stitched across "
@@ -582,7 +598,7 @@ def main() -> int:
         print("[gen] --min-turns clamped to 2 (bench requires >= 2 human turns)",
               file=sys.stderr)
         args.min_turns = 2
-    if args.max_turns < args.min_turns:
+    if args.max_turns is not None and args.max_turns < args.min_turns:
         print("[gen] --max-turns must be >= --min-turns", file=sys.stderr)
         return 1
 

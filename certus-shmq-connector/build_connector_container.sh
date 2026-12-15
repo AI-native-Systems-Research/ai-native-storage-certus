@@ -7,7 +7,7 @@
 # version is a BUILD ARG — it selects the `vllm/vllm-openai:v<X>` base image.
 # Nothing in the connector keys off it: certus_shmq_connector.compat detects the
 # installed vLLM at run time and self-adapts (matrix: 0.20, 0.22, 0.23, 0.24,
-# 0.26, 0.29, 0.30). So building a version = FROM a different base, no code change.
+# 0.26, 0.29, 0.30, 0.34, 0.35). So building a version = FROM a different base, no code change.
 #
 # The image is built into the /mnt/certus1 podman store by default, which is
 # where run-docker-certus-shmq.sh / run-bench.sh look for it. Pass the resulting
@@ -49,7 +49,7 @@ reports a missing tag as a misleading "unauthorized: incorrect username or
 password", not "not found".
 
 versions (connector compat matrix — certus_shmq_connector.compat, self-adapting):
-  0.20.0  0.22.0  0.23.0  0.24.0  0.26.0  0.29.0  0.30.0
+  0.20.0  0.22.0  0.23.0  0.24.0  0.26.0  0.29.0  0.30.0  0.34.0  0.35.0
 also built + smoke-tested from this script:
   0.27.0  0.28.0
 (any published vllm/vllm-openai:vX.Y.Z tag works; the matrix versions are the
