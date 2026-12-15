@@ -36,6 +36,8 @@ SUPPORTED_VERSIONS: tuple[tuple[int, int], ...] = (
     (0, 26),
     (0, 29),
     (0, 30),
+    (0, 34),
+    (0, 35),
 )
 
 

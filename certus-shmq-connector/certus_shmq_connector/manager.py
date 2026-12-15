@@ -292,7 +292,7 @@ class ShmqCertusOffloadingManager(OffloadingManager):
         # (upstream PR #41228) it runs the prefix lookup FIRST — one lookup()
         # per key, stopping at the first miss (_maximal_prefix_lookup) — and
         # calls touch() for the request's keys AFTER it. Only vLLM <= 0.20
-        # touched first. After upstream PR #51787 (post-0.30) the scheduler no
+        # touched first. From upstream PR #51787 (vLLM 0.31) the scheduler no
         # longer calls touch() at all, so this map stays empty and every lookup
         # is a Check. So a request's own lookups never read its own touch: what
         # touch() fills is read by the lookups of the NEXT request(s) the
@@ -722,8 +722,14 @@ class ShmqCertusOffloadingManager(OffloadingManager):
     # ── store ──
 
     def prepare_store(
-        self, keys: Iterable[OffloadKey], req_context=None
+        self, keys: Iterable[OffloadKey], req_context=None, *, trigger=None
     ) -> PrepareStoreOutput | None:
+        # ``trigger`` (0.35+ StoreTrigger, keyword-only and always passed by the
+        # scheduler: ON_COMPUTE or ON_HANDOFF) does not change what certus stores,
+        # so it is accepted and not read. Blocks the saturated tier cannot reserve
+        # are dropped, not retried (see below), so the 0.35
+        # PrepareStoreOutput.keys_to_retry keeps its empty default: retrying would
+        # re-offer them every step under sustained pressure.
         keys_list = list(keys)
         int_keys = _keys_to_u64s(keys_list)
         session_id = _session_id_to_u64(req_context)
@@ -843,7 +849,8 @@ class ShmqCertusOffloadingManager(OffloadingManager):
             self._store_drop_log_next = self._store_dropped_blocks * 2
 
     def complete_store(
-        self, keys: Iterable[OffloadKey], req_context=None, success: bool = True
+        self, keys: Iterable[OffloadKey], req_context=None, success: bool = True,
+        *, trigger=None,
     ) -> None:
         keys = list(keys)  # read more than once: the commit, its group, the store event
         int_keys = _keys_to_u64s(keys)

@@ -22,8 +22,8 @@
 #       -v $HOME/.cache/huggingface:/root/.cache/huggingface \
 #       certus-shmq-connector
 
-# vLLM base-image version. Supported (built + smoke-tested): 0.20.0, 0.22.0,
-# 0.23.0, 0.24.0, 0.26.0. The connector self-adapts at RUN time via
+# vLLM base-image version. Supported (certus_shmq_connector.compat
+# SUPPORTED_VERSIONS): 0.20, 0.22, 0.23, 0.24, 0.26, 0.29, 0.30, 0.34, 0.35. The connector self-adapts at RUN time via
 # certus_shmq_connector.compat (version detection + capability matrix) — this
 # arg only selects the base image, no code keys off it. Build another version:
 #   podman build --build-arg VLLM_VERSION=0.22.0 -f certus-shmq-connector/Dockerfile \

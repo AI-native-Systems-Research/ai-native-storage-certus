@@ -326,11 +326,9 @@ if __name__ == "__main__":
               f"kv_cache_memory_bytes={engine_kwargs['kv_cache_memory_bytes']}",
               flush=True)
 
-    sp = SamplingParams(
-        temperature=0.7,
-        top_p=0.95,
-        max_tokens=OUTPUT_TOKENS,
-    )
+    # Greedy + fixed seed by default (TEMPERATURE / SEED, see run_multiturn_common).
+    sp = common.make_sampling_params(SamplingParams, OUTPUT_TOKENS)
+    common.apply_engine_seed(engine_kwargs)
 
     if WORKLOAD_MODE == "async":
         # One vLLM coroutine per conversation on a V1 AsyncLLM. The async

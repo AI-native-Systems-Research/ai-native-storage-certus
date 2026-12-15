@@ -133,7 +133,9 @@ engine_kwargs = dict(
     disable_log_stats=False,  # enable built-in metrics: prefix-cache + preemption counters
 )
 
-sp = SamplingParams(temperature=0.7, top_p=0.95, max_tokens=OUTPUT_TOKENS)
+# Greedy + fixed seed by default (TEMPERATURE / SEED, see run_multiturn_common).
+sp = common.make_sampling_params(SamplingParams, OUTPUT_TOKENS)
+common.apply_engine_seed(engine_kwargs)
 
 # --- Per-round disk I/O accounting -------------------------------------------
 # /sys/block/<dev>/stat exposes cumulative sectors read (field 3) and sectors

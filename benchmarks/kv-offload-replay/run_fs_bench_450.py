@@ -156,7 +156,9 @@ def main():
         disable_log_stats=not CAPTURE_METRICS,
     )
 
-    sp = SamplingParams(temperature=0.7, top_p=0.95, max_tokens=OUTPUT_TOKENS)
+    # Greedy + fixed seed by default (TEMPERATURE / SEED, see run_multiturn_common).
+    sp = common.make_sampling_params(SamplingParams, OUTPUT_TOKENS)
+    common.apply_engine_seed(engine_kwargs)
 
     if WORKLOAD_MODE == "async":
         # Async model: one coroutine per conv. The elaborate per-round disk-I/O

@@ -24,7 +24,7 @@
 
 # vLLM base-image version. The connector's compat matrix
 # (certus_shmq_connector.compat SUPPORTED_VERSIONS) covers 0.20, 0.22, 0.23,
-# 0.24, 0.26, 0.29, 0.30; it self-adapts at RUN time via version detection +
+# 0.24, 0.26, 0.29, 0.30, 0.34, 0.35; it self-adapts at RUN time via version detection +
 # capability predicates, so this arg only selects the base image — no code keys
 # off it. Build another version (use a published vllm/vllm-openai:v<X> tag):
 #   podman build --build-arg VLLM_VERSION=0.29.0 -f certus-shmq-connector/Dockerfile \
