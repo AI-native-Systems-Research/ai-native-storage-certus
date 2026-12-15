@@ -11,13 +11,17 @@
 #
 #   ./run-all-granite-32g-synth-m2000-node0.sh            # full sweep
 #   SMOKE=1 ./run-all-granite-32g-synth-m2000-node0.sh    # 2 convs, 240 s, 1 pass
+#
+# Overrides: SERVER_BIN (e.g. a certus-server-yaml built with CERTUS_PROFILE=full-optimized
+# for TinyLFU), SYSTEMS (default "cputier cpuonly certus"; pass 2 runs them reversed),
+# TAG (appended to the sweep directory name), OTEL_HOST, DURATION_S.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$HERE" || exit 1
 
 export MODEL=ibm-granite/granite-4.1-8b SLOTS=16
 export OTEL_HOST=${OTEL_HOST:-/mnt/certus1/otel-synth-32convs-M2000-weka}
-export SERVER_BIN=/mnt/certus1/dwaddington-spdk-tier128/certus/target/release/certus-server-yaml
+export SERVER_BIN=${SERVER_BIN:-/mnt/certus1/dwaddington-spdk-tier128/certus/target/release/certus-server-yaml}
 export CERTUS_PCI="0000:61:00.0 0000:62:00.0 0000:63:00.0 0000:64:00.0"
 export CHANNELS=32
 export FS_TIER_ROOT=/raid0/otel-edf-cputier
@@ -31,7 +35,7 @@ if [[ "${SMOKE:-0}" == 1 ]]; then
   CD=0; PASSES=1
 else
   export STEADY_STATE_START_S=300 DURATION_S=${DURATION_S:-7200}
-  export SWEEP_ROOT=/mnt/certus1/otel-edf-node0/sweep-granite-32g-synth-m2000-$(date +%Y%m%d_%H%M%S)
+  export SWEEP_ROOT=/mnt/certus1/otel-edf-node0/sweep-granite-32g-synth-m2000${TAG:+-$TAG}-$(date +%Y%m%d_%H%M%S)
 fi
 mkdir -p "$SWEEP_ROOT" "$FS_TIER_ROOT"
 P="$SWEEP_ROOT/progress.log"
@@ -46,7 +50,8 @@ ls -Z "$OTEL_HOST/conv_00000.json" | grep -q container_file_t \
 
 first=1
 for pass in $PASSES; do
-  if [ "$pass" = 1 ]; then order="cputier cpuonly certus"; else order="certus cpuonly cputier"; fi
+  SYS="${SYSTEMS:-cputier cpuonly certus}"
+  if [ "$pass" = 1 ]; then order="$SYS"; else order="$(echo $SYS | tr ' ' '\n' | tac | tr '\n' ' ')"; fi
   for sys in $order; do
     [ $first = 1 ] || { log "cooldown ${CD}s"; sleep "$CD"; }
     first=0
